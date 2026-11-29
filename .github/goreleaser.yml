@@ -6,7 +6,7 @@ before:
 
 builds:
   - id: linux64
-    main: ./cmd/enpasscli/main.go
+    main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - linux
@@ -18,7 +18,7 @@ builds:
     ldflags:
       - -s -w -X main.version={{.Version}}
   - id: linux-arm64
-    main: ./cmd/enpasscli/main.go
+    main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - linux
@@ -30,7 +30,7 @@ builds:
     ldflags:
       - -s -w -X main.version={{.Version}}
   - id: darwin
-    main: ./cmd/enpasscli/main.go
+    main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - darwin
@@ -43,7 +43,7 @@ builds:
     ldflags:
       - -s -w -X main.version={{.Version}}
   - id: linux-armhf
-    main: ./cmd/enpasscli/main.go
+    main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - linux
@@ -57,7 +57,7 @@ builds:
     ldflags:
       - -s -w -X main.version={{.Version}}
   - id: windows-amd64
-    main: ./cmd/enpasscli/main.go
+    main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - windows
@@ -69,7 +69,7 @@ builds:
     ldflags:
       - -s -w -X main.version={{.Version}}
   - id: windows-arm64
-    main: ./cmd/enpasscli/main.go
+    main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - windows
@@ -102,8 +102,5 @@ changelog:
       - '^test:'
 
 release:
-  github:
-    owner: hazcod
-    name: enpass-cli
   prerelease: auto
   draft: false
