@@ -13,36 +13,57 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gdamore/tcell/v2"
-	"github.com/hazcod/enpass-cli/pkg/clipboard"
+	"github.com/hazcod/enpass-cli/pkg/config"
+	"github.com/hazcod/enpass-cli/pkg/daemon"
 	"github.com/hazcod/enpass-cli/pkg/enpass"
+	"github.com/hazcod/enpass-cli/pkg/gen"
+	"github.com/hazcod/enpass-cli/pkg/tui"
 	"github.com/hazcod/enpass-cli/pkg/unlock"
 	"github.com/miquella/ask"
-	"github.com/rivo/tview"
 	"github.com/sirupsen/logrus"
 )
 
 const (
 	// commands
-	cmdVersion = "version"
-	cmdHelp    = "help"
-	cmdDryRun  = "dryrun"
-	cmdList    = "list"
-	cmdShow    = "show"
-	cmdCopy    = "copy"
-	cmdPass    = "pass"
-	cmdUi      = "ui"
-	cmdCreate  = "create"
-	cmdEdit    = "edit"
-	cmdTrash   = "trash"
-	cmdRestore = "restore"
-	cmdDelete    = "delete"
-	cmdEnv       = "env"
-	cmdSSHAgent  = "ssh-agent"
-	cmdSSHImport = "ssh-import"
-	cmdSSHKeygen = "ssh-keygen"
-	cmdSSHPub    = "ssh-pub"
-	cmdSSHSign   = "ssh-sign"
+	cmdVersion        = "version"
+	cmdHelp           = "help"
+	cmdDryRun         = "dryrun"
+	cmdInit           = "init"
+	cmdList           = "list"
+	cmdShow           = "show"
+	cmdCopy           = "copy"
+	cmdPass           = "pass"
+	cmdTOTP           = "totp"
+	cmdUI             = "ui"
+	cmdCreate         = "create"
+	cmdEdit           = "edit"
+	cmdTrash          = "trash"
+	cmdRestore        = "restore"
+	cmdDelete         = "delete"
+	cmdEnv            = "env"
+	cmdGenerate       = "generate"
+	cmdRead           = "read"
+	cmdRun            = "run"
+	cmdInject         = "inject"
+	cmdAttach         = "attach"
+	cmdUnlock         = "unlock"
+	cmdLock           = "lock"
+	cmdStatus         = "status"
+	cmdCompletion     = "completion"
+	cmdSSHAgent       = "ssh-agent"
+	cmdSSHImport      = "ssh-import"
+	cmdSSHKeygen      = "ssh-keygen"
+	cmdSSHPub         = "ssh-pub"
+	cmdSSHSign        = "ssh-sign"
+	cmdSSHSetup       = "ssh-setup"
+	cmdSSHSyncConfig  = "ssh-sync-config"
+	cmdSSHGitSetup    = "ssh-git-setup"
+	cmdSSHStatus      = "ssh-status"
+	cmdSSHLock        = "ssh-lock"
+	cmdSSHReload      = "ssh-reload"
+	cmdSSHDoctor      = "ssh-doctor"
+	cmdClearClipboard = "_clear-clipboard"
+	cmdSessionDaemon  = "_session-daemon"
 
 	// defaults
 	defaultLogLevel        = logrus.InfoLevel
@@ -55,10 +76,15 @@ var (
 	version = "dev"
 	// set of all commands
 	commands = map[string]struct{}{
-		cmdVersion: {}, cmdHelp: {}, cmdDryRun: {}, cmdList: {},
-		cmdShow: {}, cmdCopy: {}, cmdPass: {}, cmdUi: {},
+		cmdVersion: {}, cmdHelp: {}, cmdDryRun: {}, cmdInit: {}, cmdList: {},
+		cmdShow: {}, cmdCopy: {}, cmdPass: {}, cmdTOTP: {}, cmdUI: {},
 		cmdCreate: {}, cmdEdit: {}, cmdTrash: {}, cmdRestore: {}, cmdDelete: {}, cmdEnv: {},
+		cmdGenerate: {}, cmdRead: {}, cmdRun: {}, cmdInject: {}, cmdAttach: {},
+		cmdUnlock: {}, cmdLock: {}, cmdStatus: {}, cmdCompletion: {},
 		cmdSSHAgent: {}, cmdSSHImport: {}, cmdSSHKeygen: {}, cmdSSHPub: {}, cmdSSHSign: {},
+		cmdSSHSetup: {}, cmdSSHSyncConfig: {}, cmdSSHGitSetup: {},
+		cmdSSHStatus: {}, cmdSSHLock: {}, cmdSSHReload: {}, cmdSSHDoctor: {},
+		cmdClearClipboard: {}, cmdSessionDaemon: {},
 	}
 )
 
@@ -66,30 +92,40 @@ type Args struct {
 	command string
 	// params
 	filters []string
+	// loaded config
+	cfg     *config.Config
+	cfgPath string
 	// flags
+	configPath       *string
 	vaultPath        *string
 	cardType         *string
 	keyFilePath      *string
 	logLevelStr      *string
 	jsonOutput       *bool
+	compact          *bool
 	nonInteractive   *bool
 	pinEnable        *bool
 	biometricEnable  *bool
+	keyringEnable    *bool
 	sort             *bool
 	trashed          *bool
+	archived         *bool
 	detailed         *bool
 	and              *bool
 	exact            *bool
 	clipboardPrimary *bool
+	clearAfter       *string
+	copyChain        *bool
 	field            *string
 	// write command flags
-	title    *string
-	login    *string
-	password *string
-	url      *string
-	notes    *string
-	category *string
-	force    *bool
+	title      *string
+	login      *string
+	password   *string
+	generatePw *bool
+	url        *string
+	notes      *string
+	category   *string
+	force      *bool
 }
 
 type credentialStore interface {
@@ -98,30 +134,38 @@ type credentialStore interface {
 }
 
 func (args *Args) parse() {
-	args.vaultPath = flag.String("vault", "", "Path to your Enpass vault.")
+	args.configPath = flag.String("config", "", "Path to unified config.toml (default: ~/.config/enpass-cli/config.toml).")
+	args.vaultPath = flag.String("vault", "", "Path or configured name of your Enpass vault.")
 	args.cardType = flag.String("type", "password", "The type of your card. (password, ...)")
 	args.keyFilePath = flag.String("keyfile", "", "Path to your Enpass vault keyfile.")
 	args.logLevelStr = flag.String("log", defaultLogLevel.String(), "The log level: trace, debug, info, warn, error, fatal, panic.")
 	args.jsonOutput = flag.Bool("json", false, "Output data in JSON format.")
+	args.compact = flag.Bool("compact", false, "Use legacy single-line log format for 'list' and 'show'.")
 	args.nonInteractive = flag.Bool("nonInteractive", false, "Disable prompts and fail instead.")
 	args.pinEnable = flag.Bool("pin", false, "Enable PIN.")
 	args.biometricEnable = flag.Bool("biometric", false, "Enable macOS biometric unlock.")
+	args.keyringEnable = flag.Bool("keyring", false, "Enable OS native keyring unlock (macOS Keychain / Linux Secret Service / Windows Credential Manager).")
 	args.and = flag.Bool("and", false, "Combines filters with AND instead of default OR.")
 	args.exact = flag.Bool("exact", false, "Matches filters against the entire title/subtitle (case-insensitive) instead of as substrings.")
 	args.sort = flag.Bool("sort", false, "Sort the output by title and username of the 'list' and 'show' command.")
 	args.trashed = flag.Bool("trashed", false, "Show trashed items in the 'list' and 'show' command.")
+	args.archived = flag.Bool("archived", false, "Show archived items in 'list', 'show', and 'ui'.")
 	args.detailed = flag.Bool("detailed", false, "Show every field of each entry in 'list' and 'show'. Without this flag, only the original summary fields (title, login, category, label, type) are displayed.")
 	args.clipboardPrimary = flag.Bool("clipboardPrimary", false, "Use primary X selection instead of clipboard for the 'copy' command.")
-	args.field = flag.String("field", "", "Field label to extract (default: password). Used with 'env' command.")
+	args.clearAfter = flag.String("clear", "", "Auto-clear clipboard after duration (e.g. 45s, 0 to disable; default from config.toml or 45s).")
+	args.copyChain = flag.Bool("chain", false, "Copy password, then press Enter to copy TOTP code (for 'copy').")
+	args.field = flag.String("field", "", "Field label to extract (default: password). Used with 'env' and 'copy' commands.")
 	// write command flags
 	args.title = flag.String("title", "", "Entry title (for create/edit).")
 	args.login = flag.String("login", "", "Username or email (for create/edit).")
 	args.password = flag.String("password", "", "Password (for create/edit). Prompts if flag present without value.")
+	args.generatePw = flag.Bool("generate", false, "Generate a strong random password automatically (for create/edit).")
 	args.url = flag.String("url", "", "URL (for create/edit).")
 	args.notes = flag.String("notes", "", "Notes (for create/edit).")
 	args.category = flag.String("category", "", "Category (for create/edit).")
 	args.force = flag.Bool("force", false, "Skip confirmation prompts.")
-	flag.Parse()
+
+	_ = flag.CommandLine.Parse(normalizeCLIArgs(flag.CommandLine, os.Args[1:]))
 	args.command = strings.ToLower(flag.Arg(0))
 	if len(flag.Args()) > 1 {
 		args.filters = flag.Args()[1:]
@@ -142,38 +186,56 @@ func prompt(logger *logrus.Logger, args *Args, msg string) string {
 }
 
 func printHelp() {
-	fmt.Println("Usage: enpass-cli [flags] <command> [filters...]")
+	fmt.Println("Usage: enpass-cli [flags] <command> [command-flags] [filters...]")
 	fmt.Println()
-	fmt.Println("Commands:")
+	fmt.Println("Setup & Session:")
+	fmt.Println("  init              Interactive setup wizard (discovers vaults, writes config.toml)")
+	fmt.Println("  unlock            Unlock vault(s) into the in-memory session daemon")
+	fmt.Println("  lock              Lock the session daemon and running SSH agent")
+	fmt.Println("  status            Show session daemon and SSH agent status")
+	fmt.Println()
+	fmt.Println("Vault Reading & Clipboard:")
 	fmt.Println("  list [filter]     List entries (without passwords; TOTP fields masked)")
 	fmt.Println("  show [filter]     Show entries (with passwords; computes RFC 6238 TOTP code)")
-	fmt.Println("  copy <filter>     Copy password to clipboard")
+	fmt.Println("  copy <filter>     Copy password (or -field / -chain) to clipboard with auto-clear")
 	fmt.Println("  pass <filter>     Print password to stdout")
-	fmt.Println("  env VARNAME=filter  Output entry field as KEY=VALUE for shell eval")
-	fmt.Println("  ui                Interactive terminal UI")
-	fmt.Println("  create            Create a new entry")
-	fmt.Println("  edit <filter>     Edit an existing entry")
+	fmt.Println("  totp <filter>     Print, copy (-copy), or watch (-watch) live RFC 6238 TOTP code")
+	fmt.Println("  attach <list|get> List or extract vault attachments")
+	fmt.Println("  ui                Interactive 2-pane terminal UI with fuzzy search & live TOTP")
+	fmt.Println()
+	fmt.Println("Secret Injection & Workflows:")
+	fmt.Println("  read <uri>        Resolve a single enpass://<vault>/<item>/<field>[?totp=1] URI")
+	fmt.Println("  run -- <cmd>      Run a command with enpass:// env vars resolved and stdout masked")
+	fmt.Println("  inject            Render {{ enpass://... }} placeholders in config templates")
+	fmt.Println("  env VAR=filter    Output entry field as KEY=VALUE for shell eval")
+	fmt.Println("  generate          Generate a strong random password or Diceware passphrase")
+	fmt.Println()
+	fmt.Println("Vault Editing:")
+	fmt.Println("  create            Create a new entry (supports -generate)")
+	fmt.Println("  edit <filter>     Edit an existing entry (supports -generate)")
 	fmt.Println("  trash <filter>    Move entry to trash")
 	fmt.Println("  restore <filter>  Restore entry from trash")
 	fmt.Println("  delete <filter>   Permanently delete entry")
+	fmt.Println()
+	fmt.Println("SSH Agent & Keys:")
+	fmt.Println("  ssh-setup         One-command wizard to configure ssh-agent, OS service & shell")
 	fmt.Println("  ssh-agent         Run a vault-backed SSH agent (1Password-style)")
 	fmt.Println("  ssh-import        Import an existing SSH private key into the vault")
 	fmt.Println("  ssh-keygen        Generate a new SSH key directly into the vault")
 	fmt.Println("  ssh-pub [filter]  Print OpenSSH public keys stored in the vault")
+	fmt.Println("  ssh-sync-config   Export public keys & generate ~/.ssh/enpass/config bookmarks")
+	fmt.Println("  ssh-git-setup     Configure Git SSH commit signing with a vault key")
 	fmt.Println("  ssh-sign          Git gpg.ssh.program wrapper using enpass-cli's agent")
+	fmt.Println("  ssh-status        Inspect running ssh-agent keys and recent signing audit log")
+	fmt.Println("  ssh-lock          Immediately lock the running ssh-agent")
+	fmt.Println("  ssh-reload        Force reload of keys from vaults in the running ssh-agent")
+	fmt.Println("  ssh-doctor        Run diagnostic checks on SSH agent, socket, config, and Git")
+	fmt.Println()
+	fmt.Println("Misc:")
+	fmt.Println("  completion <sh>   Output shell completion script (bash, zsh, fish, powershell)")
 	fmt.Println("  dryrun            Test vault opening")
 	fmt.Println("  version           Print version")
 	fmt.Println("  help              Print this help")
-	fmt.Println()
-	fmt.Println("Pass -detailed to list/show to see every field of each entry instead of")
-	fmt.Println("only the summary fields (title, login, category, label, type). TOTP fields")
-	fmt.Println("are treated as sensitive: their secret is hidden in list, and show prints")
-	fmt.Println("the current RFC 6238 code alongside the secret.")
-	fmt.Println()
-	fmt.Println("The env command outputs vault values as shell-safe KEY='value' lines.")
-	fmt.Println("Use -field to select a specific field label (default: password).")
-	fmt.Println("  eval $(enpass-cli -vault /path env MY_SECRET=\"entry title\")")
-	fmt.Println("  eval $(enpass-cli -vault /path env -field \"Access Key\" AWS_KEY=\"AWS\")")
 	fmt.Println()
 	fmt.Println("Flags:")
 	flag.Usage()
@@ -195,7 +257,7 @@ func listEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	if err != nil {
 		logger.WithError(err).Fatal(err.Error())
 	}
-	outputEntriesOrLog(logger, entries, args)
+	outputEntriesOrLog(logger, entries, args, false)
 }
 
 func showEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
@@ -203,17 +265,17 @@ func showEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	if err != nil {
 		logger.WithError(err).Fatal(err.Error())
 	}
-	outputEntriesOrLog(logger, entries, args)
+	outputEntriesOrLog(logger, entries, args, true)
 }
 
 // entryView is one Enpass item with all of its fields grouped together.
 type entryView struct {
-	UUID     string       `json:"uuid"`
-	Title    string       `json:"title"`
-	Subtitle string       `json:"subtitle,omitempty"`
-	Category string       `json:"category,omitempty"`
-	Trashed  bool         `json:"trashed,omitempty"`
-	Fields   []fieldView  `json:"fields"`
+	UUID     string      `json:"uuid"`
+	Title    string      `json:"title"`
+	Subtitle string      `json:"subtitle,omitempty"`
+	Category string      `json:"category,omitempty"`
+	Trashed  bool        `json:"trashed,omitempty"`
+	Fields   []fieldView `json:"fields"`
 }
 
 // fieldView is a single field of an entry (username, email, password, ...).
@@ -257,6 +319,9 @@ func collectEntries(vault *enpass.Vault, args *Args, includeSensitive bool) ([]e
 			continue
 		}
 		if c.IsTrashed() && !*args.trashed {
+			continue
+		}
+		if c.IsArchived() && !*args.archived {
 			continue
 		}
 		// Non-password field values are stored in cleartext; Decrypt() returns
@@ -321,62 +386,12 @@ func collectEntries(vault *enpass.Vault, args *Args, includeSensitive bool) ([]e
 	return entries, nil
 }
 
-func outputEntriesOrLog(logger *logrus.Logger, entries []entryView, args *Args) {
+func outputEntriesOrLog(logger *logrus.Logger, entries []entryView, args *Args, includeSensitive bool) {
 	if *args.detailed {
 		outputDetailed(logger, entries, args)
 		return
 	}
-	outputCompact(logger, entries, args)
-}
-
-// outputCompact reproduces the original list/show output: one row per entry
-// with the summary fields title, login, category, label, type — plus password
-// when present (show mode).
-func outputCompact(logger *logrus.Logger, entries []entryView, args *Args) {
-	type compactRow struct {
-		Title    string `json:"title"`
-		Login    string `json:"login"`
-		Category string `json:"category"`
-		Label    string `json:"label"`
-		Type     string `json:"type"`
-		Password string `json:"password,omitempty"`
-	}
-
-	rows := make([]compactRow, 0, len(entries))
-	for _, e := range entries {
-		anchor := anchorField(e.Fields)
-		row := compactRow{
-			Title:    e.Title,
-			Login:    e.Subtitle,
-			Category: e.Category,
-		}
-		if anchor != nil {
-			row.Label = anchor.Label
-			row.Type = anchor.Type
-			if anchor.Sensitive {
-				row.Password = anchor.Value
-			}
-		}
-		rows = append(rows, row)
-	}
-
-	if *args.jsonOutput {
-		jsonData, err := json.Marshal(rows)
-		if err != nil {
-			logger.WithError(err).Fatal("could not marshal JSON data")
-		}
-		fmt.Println(string(jsonData))
-		return
-	}
-	for _, r := range rows {
-		format := "> title: %s  login: %s  cat.: %s  label: %s  type: %s"
-		vals := []any{r.Title, r.Login, r.Category, r.Label, r.Type}
-		if r.Password != "" {
-			format += "  password: %s"
-			vals = append(vals, r.Password)
-		}
-		logger.Printf(format, vals...)
-	}
+	outputTable(logger, entries, args, includeSensitive)
 }
 
 // outputDetailed emits the grouped per-field view: one header line per entry
@@ -401,7 +416,7 @@ func outputDetailed(logger *logrus.Logger, entries []entryView, args *Args) {
 		if e.Trashed {
 			header += "  [trashed]"
 		}
-		logger.Print(header)
+		fmt.Println(header)
 		for _, f := range e.Fields {
 			name := f.Label
 			if name == "" {
@@ -416,16 +431,16 @@ func outputDetailed(logger *logrus.Logger, entries []entryView, args *Args) {
 				indent = sectionIndent
 			}
 			if f.Type == "totp" && (f.TOTPCode != "" || f.TOTPError != "") {
-				renderTOTPField(logger, indent, name, f)
+				renderTOTPField(indent, name, f)
 				continue
 			}
 			switch {
 			case f.Sensitive && f.Value == "":
-				logger.Printf("%s%s (%s): ********", indent, name, f.Type)
+				fmt.Printf("%s%s (%s): ********\n", indent, name, f.Type)
 			case f.Value != "":
-				logger.Printf("%s%s (%s): %s", indent, name, f.Type, f.Value)
+				fmt.Printf("%s%s (%s): %s\n", indent, name, f.Type, f.Value)
 			default:
-				logger.Printf("%s%s (%s)", indent, name, f.Type)
+				fmt.Printf("%s%s (%s)\n", indent, name, f.Type)
 			}
 		}
 	}
@@ -439,7 +454,7 @@ const (
 // renderTOTPField prints a TOTP field. When the code could be computed we
 // show it; otherwise we tell the user the value is dynamic. The secret is
 // only included when collectEntries chose to expose it (i.e. show mode).
-func renderTOTPField(logger *logrus.Logger, indent, name string, f fieldView) {
+func renderTOTPField(indent, name string, f fieldView) {
 	parts := []string{}
 	switch {
 	case f.TOTPCode != "":
@@ -447,13 +462,13 @@ func renderTOTPField(logger *logrus.Logger, indent, name string, f fieldView) {
 	case f.TOTPError != "":
 		parts = append(parts, "<dynamic TOTP value>")
 	default:
-		logger.Printf("%s%s (%s)", indent, name, f.Type)
+		fmt.Printf("%s%s (%s)\n", indent, name, f.Type)
 		return
 	}
 	if f.Value != "" {
 		parts = append(parts, "secret: "+f.Value)
 	}
-	logger.Printf("%s%s (%s): %s", indent, name, f.Type, strings.Join(parts, "  "))
+	fmt.Printf("%s%s (%s): %s\n", indent, name, f.Type, strings.Join(parts, "  "))
 }
 
 // anchorField picks the field that represents the entry in compact mode.
@@ -478,28 +493,11 @@ func anchorField(fields []fieldView) *fieldView {
 }
 
 func copyEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := vault.GetEntry(*args.cardType, args.filters, true)
-	if err != nil {
-		logger.WithError(err).Fatal("could not retrieve unique card")
-	}
-
-	decrypted, err := card.Decrypt()
-	if err != nil {
-		logger.WithError(err).Fatal("could not decrypt card")
-	}
-
-	if *args.clipboardPrimary {
-		clipboard.Primary = true
-		logger.Debug("primary X selection enabled")
-	}
-
-	if err := clipboard.WriteAll(decrypted); err != nil {
-		logger.WithError(err).Fatal("could not copy password to clipboard")
-	}
+	copyEntryUpgraded(logger, vault, args)
 }
 
 func entryPassword(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := vault.GetEntry(*args.cardType, args.filters, true)
+	card, err := pickUniqueEntry(vault, *args.cardType, args.filters, args)
 	if err != nil {
 		logger.WithError(err).Fatal("could not retrieve unique card")
 	}
@@ -627,89 +625,74 @@ func shellQuote(s string) string {
 }
 
 func ui(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	cards, err := vault.GetEntries(*args.cardType, args.filters)
+	typeFilter := *args.cardType
+	if typeFilter == "password" {
+		typeFilter = ""
+	}
+	cards, err := vault.GetAllFields(typeFilter, args.filters)
 	if err != nil {
 		logger.WithError(err).Fatal("could not retrieve cards")
 	}
-	if *args.sort {
-		sortEntries(cards)
-	}
 
-	app := tview.NewApplication()
-	flex := tview.NewFlex().SetDirection(tview.FlexRow)
-	table := tview.NewTable().SetBorders(false)
-	flex.AddItem(table, 0, 1, true)
+	tagMap, _ := vault.GetItemTags()
 
-	var visibleCards []enpass.Card
-	render := func(filter string) {
-		filter = strings.ToLower(filter)
-		visibleCards = []enpass.Card{}
-
-		table.Clear()
-		table.SetCell(0, 0, tview.NewTableCell("Title").SetBackgroundColor(tcell.ColorGray))
-		table.SetCell(0, 1, tview.NewTableCell("Subtitle").SetBackgroundColor(tcell.ColorGray))
-		table.SetCell(0, 2, tview.NewTableCell("Category").SetBackgroundColor(tcell.ColorGray))
-
-		i := 0
-		for _, card := range cards {
-			if card.IsTrashed() && !*args.trashed {
-				continue
-			}
-			if !strings.Contains(strings.ToLower(card.Title+" "+card.Subtitle), filter) {
-				continue
-			}
-
-			table.SetCell(i+1, 0, tview.NewTableCell(card.Title))
-			table.SetCell(i+1, 1, tview.NewTableCell(card.Subtitle))
-			table.SetCell(i+1, 2, tview.NewTableCell(card.Category))
-			i += 1
-			visibleCards = append(visibleCards, card)
+	order := make([]string, 0)
+	groups := make(map[string]*tui.Entry)
+	for _, c := range cards {
+		if c.IsDeleted() {
+			continue
 		}
-	}
-	render("") // render ininital table without filter
-
-	statusText := tview.NewTextView().SetChangedFunc(func() {
-		app.Draw()
-	})
-
-	inputField := tview.NewInputField()
-	inputField.SetLabel("Search: ").
-		SetFieldWidth(30).
-		SetDoneFunc(func(key tcell.Key) {
-			render(inputField.GetText())
-			app.SetFocus(table)
-			statusText.SetText(fmt.Sprintf("found %d", len(visibleCards)))
+		val, derr := c.Decrypt()
+		if derr != nil {
+			logger.WithError(derr).Debugf("skipping unreadable field %s/%s", c.Title, c.Label)
+			continue
+		}
+		g, ok := groups[c.UUID]
+		if !ok {
+			g = &tui.Entry{
+				UUID:     c.UUID,
+				Title:    c.Title,
+				Subtitle: c.Subtitle,
+				Category: c.Category,
+				Note:     c.Note,
+				Tags:     tagMap[c.UUID],
+				Trashed:  c.IsTrashed(),
+				Archived: c.IsArchived(),
+			}
+			groups[c.UUID] = g
+			order = append(order, c.UUID)
+		}
+		if val == "" && c.Type != "section" {
+			continue
+		}
+		g.Fields = append(g.Fields, tui.Field{
+			Type:      c.Type,
+			Label:     c.Label,
+			Sensitive: c.Sensitive || c.Type == "totp",
+			Value:     val,
 		})
+	}
 
-	status := tview.NewFlex()
-	status.AddItem(inputField, 0, 1, false)
-	status.AddItem(statusText, 0, 1, false)
-	flex.AddItem(status, 1, 1, false)
+	entries := make([]tui.Entry, 0, len(order))
+	for _, id := range order {
+		entries = append(entries, *groups[id])
+	}
+	if *args.sort {
+		sort.SliceStable(entries, func(i, j int) bool {
+			return strings.ToLower(entries[i].Title) < strings.ToLower(entries[j].Title)
+		})
+	}
 
-	table.SetInputCapture(func(event *tcell.EventKey) *tcell.EventKey {
-		if event.Rune() == '/' {
-			app.SetFocus(inputField)
-		}
-		return event
+	err = tui.Run(entries, tui.Options{
+		IncludeTrashed:  *args.trashed,
+		IncludeArchived: *args.archived,
+		ClipboardClear:  resolveClipboardClearDuration(args),
+		OnTrash: func(entryUUID string) error {
+			return vault.TrashEntry(entryUUID)
+		},
 	})
-
-	table.Select(0, 0).SetFixed(1, 1)
-	table.SetSelectable(true, false)
-	table.SetSelectedFunc(func(row int, column int) {
-		card := visibleCards[row-1]
-		if decrypted, err := card.Decrypt(); err != nil {
-			logger.WithError(err).Fatal("could not decrypt card")
-		} else {
-			if err := clipboard.WriteAll(decrypted); err != nil {
-				logger.WithError(err).Fatal("could not copy password to clipboard")
-			} else {
-				statusText.SetText("copied password for " + card.Title)
-			}
-		}
-	})
-
-	if err := app.SetRoot(flex, true).SetFocus(inputField).Run(); err != nil {
-		panic(err)
+	if err != nil {
+		logger.WithError(err).Fatal("TUI exited with error")
 	}
 }
 
@@ -734,8 +717,91 @@ func assembleVaultCredentials(logger *logrus.Logger, args *Args, store credentia
 	return credentials
 }
 
+// resolveVaultCredentials checks the in-memory session daemon first (for instant
+// <10ms unlock), then falls back to MASTERPW, configured/flag OS unlock stores
+// (-biometric / -keyring / -pin / config.toml unlock), or an interactive prompt.
+func resolveVaultCredentials(logger *logrus.Logger, args *Args, vc config.VaultConfig) (*enpass.VaultCredentials, credentialStore) {
+	kf := *args.keyFilePath
+	if kf == "" {
+		kf = vc.Keyfile
+	}
+
+	// Fast path: check session daemon cache.
+	if key, ok := daemon.NewClient("").GetDBKey(vc.Path); ok && len(key) > 0 {
+		logger.Debug("unlocked vault via session daemon")
+		return &enpass.VaultCredentials{
+			DBKey:       key,
+			KeyfilePath: kf,
+		}, nil
+	}
+
+	enabledFlags := 0
+	if *args.pinEnable {
+		enabledFlags++
+	}
+	if *args.biometricEnable {
+		enabledFlags++
+	}
+	if *args.keyringEnable {
+		enabledFlags++
+	}
+	if enabledFlags > 1 {
+		logger.Fatal("-pin, -biometric, and -keyring cannot be used together")
+	}
+
+	tmpArgs := *args
+	vp := vc.Path
+	tmpArgs.vaultPath = &vp
+	tmpArgs.keyFilePath = &kf
+
+	var store credentialStore
+	switch {
+	case *args.pinEnable:
+		logger.Debug("PIN enabled, using store")
+		store = initializeStore(logger, &tmpArgs)
+	case *args.biometricEnable:
+		logger.Debug("biometric unlock enabled, using store")
+		store = initializeBiometricStore(logger, &tmpArgs)
+	case *args.keyringEnable:
+		logger.Debug("keyring unlock enabled, using store")
+		store = initializeKeyringStore(logger, &tmpArgs)
+	case os.Getenv("MASTERPW") == "":
+		// Apply per-vault unlock preference from config.toml when MASTERPW is not set.
+		switch strings.ToLower(strings.TrimSpace(vc.Unlock)) {
+		case "pin":
+			store = initializeStore(logger, &tmpArgs)
+		case "biometric":
+			resolved, _ := filepath.EvalSymlinks(vc.Path)
+			if resolved == "" {
+				resolved = vc.Path
+			}
+			if bs, err := unlock.NewBiometricStore(resolved, logger.Level); err == nil {
+				store = bs
+			} else {
+				logger.WithError(err).Warn("configured biometric unlock unavailable; falling back to password prompt")
+			}
+		case "keyring":
+			resolved, _ := filepath.EvalSymlinks(vc.Path)
+			if resolved == "" {
+				resolved = vc.Path
+			}
+			if ks, err := unlock.NewKeyringStore(resolved, logger.Level); err == nil {
+				store = ks
+			} else {
+				logger.WithError(err).Warn("configured keyring unlock unavailable; falling back to password prompt")
+			}
+		}
+	}
+
+	creds := assembleVaultCredentials(logger, &tmpArgs, store)
+	return creds, store
+}
+
 func initializeStore(logger *logrus.Logger, args *Args) *unlock.SecureStore {
 	vaultPath, _ := filepath.EvalSymlinks(*args.vaultPath)
+	if vaultPath == "" {
+		vaultPath = *args.vaultPath
+	}
 	store, err := unlock.NewSecureStore(filepath.Base(vaultPath), logger.Level)
 	if err != nil {
 		logger.WithError(err).Fatal("could not create store")
@@ -765,11 +831,26 @@ func initializeStore(logger *logrus.Logger, args *Args) *unlock.SecureStore {
 
 func initializeBiometricStore(logger *logrus.Logger, args *Args) *unlock.BiometricStore {
 	vaultPath, _ := filepath.EvalSymlinks(*args.vaultPath)
+	if vaultPath == "" {
+		vaultPath = *args.vaultPath
+	}
 	store, err := unlock.NewBiometricStore(vaultPath, logger.Level)
 	if err != nil {
 		logger.WithError(err).Fatal("could not create biometric store")
 	}
 
+	return store
+}
+
+func initializeKeyringStore(logger *logrus.Logger, args *Args) unlock.KeyringStore {
+	vaultPath, _ := filepath.EvalSymlinks(*args.vaultPath)
+	if vaultPath == "" {
+		vaultPath = *args.vaultPath
+	}
+	store, err := unlock.NewKeyringStore(vaultPath, logger.Level)
+	if err != nil {
+		logger.WithError(err).Fatal("could not create keyring store")
+	}
 	return store
 }
 
@@ -791,9 +872,17 @@ func createEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		}
 	}
 
-	// Prompt for password if flag was not provided
+	// Generate or prompt for password if flag was not provided
 	if *args.password == "" {
-		entry.Password = prompt(logger, args, "password")
+		if *args.generatePw {
+			pw, err := gen.Password(gen.DefaultPasswordOptions())
+			if err != nil {
+				logger.WithError(err).Fatal("could not generate password")
+			}
+			entry.Password = pw
+		} else {
+			entry.Password = prompt(logger, args, "password")
+		}
 	}
 
 	uuid, err := vault.CreateEntry(entry)
@@ -805,7 +894,7 @@ func createEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := vault.GetEntry(*args.cardType, args.filters, true)
+	card, err := pickUniqueEntry(vault, *args.cardType, args.filters, args)
 	if err != nil {
 		logger.WithError(err).Fatal("could not find unique entry to edit")
 	}
@@ -818,8 +907,14 @@ func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		Category: *args.category,
 	}
 
-	// Handle password - prompt if flag was passed but empty
-	if isFlagPassed("password") && *args.password == "" {
+	// Handle password - generate if -generate, or prompt if flag was passed but empty
+	if *args.generatePw && *args.password == "" {
+		pw, err := gen.Password(gen.DefaultPasswordOptions())
+		if err != nil {
+			logger.WithError(err).Fatal("could not generate password")
+		}
+		updates.Password = pw
+	} else if isFlagPassed("password") && *args.password == "" {
 		updates.Password = prompt(logger, args, "new password")
 	} else {
 		updates.Password = *args.password
@@ -841,7 +936,7 @@ func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 func trashEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := vault.GetEntry(*args.cardType, args.filters, true)
+	card, err := pickUniqueEntry(vault, *args.cardType, args.filters, args)
 	if err != nil {
 		logger.WithError(err).Fatal("could not find unique entry to trash")
 	}
@@ -984,21 +1079,76 @@ func main() {
 	}
 	logger := logrus.New()
 	logger.SetLevel(logLevel)
+	logger.SetOutput(os.Stderr)
 
 	if _, contains := commands[args.command]; !contains {
 		printHelp()
 		logger.Exit(1)
 	}
 
+	// Load unified config.toml (or legacy agent.toml fallback).
+	cfg, cfgPath, cfgErr := config.Load(*args.configPath)
+	if cfgErr != nil {
+		if *args.configPath != "" {
+			logger.WithError(cfgErr).Fatal("could not load config file")
+		}
+		logger.WithError(cfgErr).Warn("could not load default config file; continuing with defaults")
+		cfg = &config.Config{}
+	}
+	args.cfg = cfg
+	args.cfgPath = cfgPath
+
+	// Apply config defaults when CLI flags were not explicitly supplied.
+	if !isFlagPassed("sort") && args.cfg.Sort {
+		*args.sort = true
+	}
+	if !isFlagPassed("json") && strings.EqualFold(args.cfg.Output, "json") {
+		*args.jsonOutput = true
+	}
+
+	// Vault-independent & multi-vault commands.
 	switch args.command {
 	case cmdHelp:
 		printHelp()
 		return
 	case cmdVersion:
-		logger.Printf(
-			"%s arch=%s os=%s version=%s",
+		fmt.Printf(
+			"%s arch=%s os=%s version=%s\n",
 			filepath.Base(os.Args[0]), runtime.GOARCH, runtime.GOOS, version,
 		)
+		return
+	case cmdClearClipboard:
+		runClearClipboardCommand(logger, args)
+		return
+	case cmdSessionDaemon:
+		runSessionDaemonCommand(logger, args)
+		return
+	case cmdCompletion:
+		runCompletionCommand(logger, args)
+		return
+	case cmdGenerate:
+		runGenerateCommand(logger, args)
+		return
+	case cmdInit:
+		runInitCommand(logger, args)
+		return
+	case cmdUnlock:
+		runUnlockCommand(logger, args)
+		return
+	case cmdLock:
+		runLockCommand(logger, args)
+		return
+	case cmdStatus:
+		runStatusCommand(logger, args)
+		return
+	case cmdRead:
+		runReadCommand(logger, args)
+		return
+	case cmdRun:
+		runRunCommand(logger, args)
+		return
+	case cmdInject:
+		runInjectCommand(logger, args)
 		return
 	case cmdSSHAgent:
 		runSSHAgentCommand(logger, args)
@@ -1006,33 +1156,40 @@ func main() {
 	case cmdSSHSign:
 		runSSHSignCommand(logger, args)
 		return
+	case cmdSSHSetup:
+		runSSHSetupCommand(logger, args)
+		return
+	case cmdSSHSyncConfig:
+		runSSHSyncConfigCommand(logger, args)
+		return
+	case cmdSSHStatus:
+		runSSHControlAction(logger, args, "status")
+		return
+	case cmdSSHLock:
+		runSSHControlAction(logger, args, "lock")
+		return
+	case cmdSSHReload:
+		runSSHControlAction(logger, args, "reload")
+		return
+	case cmdSSHDoctor:
+		runSSHDoctorCommand(logger, args)
+		return
 	}
 
-	vault, err := enpass.NewVault(*args.vaultPath, logger.Level)
+	vc, err := args.cfg.ResolveVault(*args.vaultPath)
+	if err != nil {
+		logger.WithError(err).Fatal("could not resolve vault (pass -vault=PATH or run 'enpass-cli init')")
+	}
+	*args.vaultPath = vc.Path
+
+	vault, err := enpass.NewVault(vc.Path, logger.Level)
 	if err != nil {
 		logger.WithError(err).Fatal("could not create vault")
 	}
 	vault.FilterAnd = *args.and
 	vault.FilterExact = *args.exact
 
-	if *args.pinEnable && *args.biometricEnable {
-		logger.Fatal("-pin and -biometric cannot be used together")
-	}
-
-	var store credentialStore
-	if *args.pinEnable {
-		logger.Debug("PIN enabled, using store")
-		store = initializeStore(logger, args)
-		logger.Debug("initialized store")
-	} else if *args.biometricEnable {
-		logger.Debug("biometric unlock enabled, using store")
-		store = initializeBiometricStore(logger, args)
-		logger.Debug("initialized biometric store")
-	} else {
-		logger.Debug("PIN disabled")
-	}
-
-	credentials := assembleVaultCredentials(logger, args, store)
+	credentials, store := resolveVaultCredentials(logger, args, vc)
 
 	defer func() {
 		vault.Close()
@@ -1054,7 +1211,9 @@ func main() {
 		copyEntry(logger, vault, args)
 	case cmdPass:
 		entryPassword(logger, vault, args)
-	case cmdUi:
+	case cmdTOTP:
+		runTOTPCommand(logger, vault, args)
+	case cmdUI:
 		ui(logger, vault, args)
 	case cmdCreate:
 		createEntry(logger, vault, args)
@@ -1068,12 +1227,16 @@ func main() {
 		envEntries(logger, vault, args)
 	case cmdDelete:
 		deleteEntry(logger, vault, args)
+	case cmdAttach:
+		runAttachCommand(logger, vault, args)
 	case cmdSSHImport:
 		runSSHImportCommand(logger, vault, args)
 	case cmdSSHKeygen:
 		runSSHKeygenCommand(logger, vault, args)
 	case cmdSSHPub:
 		runSSHPubCommand(logger, vault, args)
+	case cmdSSHGitSetup:
+		runSSHGitSetupCommand(logger, vault, args)
 	default:
 		logger.WithField("command", args.command).Fatal("unknown command")
 	}

@@ -29,6 +29,8 @@ type EnpassAgent struct {
 	cachePublicKeys bool
 	autoLock        time.Duration
 	lastActivity    time.Time
+	startedAt       time.Time
+	audit           []AuditEntry
 
 	policy     *PolicyEngine
 	reloadFunc func() ([]LoadedKey, bool, error)
@@ -38,10 +40,12 @@ type EnpassAgent struct {
 
 // NewEnpassAgent constructs an EnpassAgent pre-loaded with initialKeys.
 func NewEnpassAgent(initialKeys []LoadedKey, opts AgentOptions) *EnpassAgent {
+	now := time.Now()
 	a := &EnpassAgent{
 		cachePublicKeys: opts.CachePublicKeys,
 		autoLock:        opts.AutoLock,
-		lastActivity:    time.Now(),
+		lastActivity:    now,
+		startedAt:       now,
 		policy:          NewPolicyEngine(opts.ApprovalMode, opts.ApprovalTTL, opts.Prompter),
 		reloadFunc:      opts.ReloadFunc,
 		unlockFunc:      opts.UnlockFunc,
@@ -260,6 +264,15 @@ func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.
 		Forwarded:   forwarded,
 		ForwardHops: hops,
 	}); err != nil {
+		a.recordAudit(AuditEntry{
+			Timestamp: time.Now(),
+			KeyTitle:  pubInfo.ItemTitle,
+			KeyFP:     pubInfo.Fingerprint,
+			Caller:    peer.Summary(),
+			Forwarded: forwarded,
+			Allowed:   false,
+			Reason:    err.Error(),
+		})
 		return nil, fmt.Errorf("signing denied: %w", err)
 	}
 
@@ -267,6 +280,15 @@ func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.
 	if err != nil {
 		return nil, err
 	}
+
+	a.recordAudit(AuditEntry{
+		Timestamp: time.Now(),
+		KeyTitle:  pubInfo.ItemTitle,
+		KeyFP:     pubInfo.Fingerprint,
+		Caller:    peer.Summary(),
+		Forwarded: forwarded,
+		Allowed:   true,
+	})
 
 	a.mu.Lock()
 	a.lastActivity = time.Now()

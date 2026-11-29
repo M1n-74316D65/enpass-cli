@@ -12,15 +12,25 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Config models ~/.config/enpass-cli/agent.toml (inspired by 1Password's agent.toml).
+// Config models ~/.config/enpass-cli/agent.toml or the unified config.toml.
 type Config struct {
-	Socket          string          `toml:"socket"`
-	AutoLock        string          `toml:"auto_lock"`
-	Approval        string          `toml:"approval"`
-	ApprovalTTL     string          `toml:"approval_ttl"`
-	CachePublicKeys *bool           `toml:"cache_public_keys"`
-	Vaults          []VaultConfig   `toml:"vaults"`
-	SSHKeys         []KeyRuleConfig `toml:"ssh-keys"`
+	Socket          string           `toml:"socket"`
+	AutoLock        string           `toml:"auto_lock"`
+	Approval        string           `toml:"approval"`
+	ApprovalTTL     string           `toml:"approval_ttl"`
+	CachePublicKeys *bool            `toml:"cache_public_keys"`
+	SSHAgent        *SSHAgentSection `toml:"ssh-agent"`
+	Vaults          []VaultConfig    `toml:"vaults"`
+	SSHKeys         []KeyRuleConfig  `toml:"ssh-keys"`
+}
+
+// SSHAgentSection mirrors the [ssh-agent] table inside unified config.toml.
+type SSHAgentSection struct {
+	Socket          string `toml:"socket"`
+	AutoLock        string `toml:"auto_lock"`
+	Approval        string `toml:"approval"`
+	ApprovalTTL     string `toml:"approval_ttl"`
+	CachePublicKeys *bool  `toml:"cache_public_keys"`
 }
 
 // VaultConfig describes one Enpass vault to load SSH keys from.
@@ -28,36 +38,55 @@ type VaultConfig struct {
 	Name    string `toml:"name"`
 	Path    string `toml:"path"`
 	Keyfile string `toml:"keyfile"`
-	Unlock  string `toml:"unlock"` // "biometric" | "pin" | "prompt"
+	Unlock  string `toml:"unlock"` // "biometric" | "keyring" | "pin" | "prompt"
 }
 
 // KeyRuleConfig is one [[ssh-keys]] selector/ordering rule.
 // All non-empty fields in a rule act as an AND filter.
 type KeyRuleConfig struct {
-	Item     string `toml:"item"`     // Item title or UUID (case-insensitive)
-	Vault    string `toml:"vault"`    // Vault name (case-insensitive)
-	Tag      string `toml:"tag"`      // Enpass tag (case-insensitive)
-	Category string `toml:"category"` // Enpass category (case-insensitive)
+	Item     string   `toml:"item"`     // Item title or UUID (case-insensitive)
+	Vault    string   `toml:"vault"`    // Vault name (case-insensitive)
+	Tag      string   `toml:"tag"`      // Enpass tag (case-insensitive)
+	Category string   `toml:"category"` // Enpass category (case-insensitive)
+	Hosts    []string `toml:"hosts"`    // Optional SSH Bookmarks host aliases
+	HostName string   `toml:"hostname"`
+	User     string   `toml:"user"`
+	Port     int      `toml:"port"`
 }
 
-// DefaultConfigPath returns the platform-standard path for agent.toml.
+// DefaultConfigPath returns the platform-standard path for config.toml (falling back to legacy agent.toml).
 func DefaultConfigPath() string {
+	if env := os.Getenv("ENPASS_CONFIG"); env != "" {
+		return ExpandPath(env)
+	}
+	dir := defaultConfigDir()
+	if dir == "" {
+		return ""
+	}
+	unified := filepath.Join(dir, "config.toml")
+	if _, err := os.Stat(unified); err == nil {
+		return unified
+	}
+	return filepath.Join(dir, "agent.toml")
+}
+
+func defaultConfigDir() string {
 	if runtime.GOOS == "windows" {
 		if appData := os.Getenv("LOCALAPPDATA"); appData != "" {
-			return filepath.Join(appData, "enpass-cli", "agent.toml")
+			return filepath.Join(appData, "enpass-cli")
 		}
 	}
 	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "enpass-cli", "agent.toml")
+		return filepath.Join(xdg, "enpass-cli")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".config", "enpass-cli", "agent.toml")
+	return filepath.Join(home, ".config", "enpass-cli")
 }
 
-// LoadConfig reads and validates an agent.toml file from path.
+// LoadConfig reads and validates an agent.toml or unified config.toml file from path.
 func LoadConfig(path string) (*Config, error) {
 	expanded := ExpandPath(path)
 	data, err := os.ReadFile(expanded)
@@ -72,6 +101,25 @@ func ParseConfig(data []byte) (*Config, error) {
 	var cfg Config
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("could not parse agent.toml: %w", err)
+	}
+
+	// Merge [ssh-agent] table (from unified config.toml) if present.
+	if cfg.SSHAgent != nil {
+		if cfg.SSHAgent.Socket != "" {
+			cfg.Socket = cfg.SSHAgent.Socket
+		}
+		if cfg.SSHAgent.AutoLock != "" {
+			cfg.AutoLock = cfg.SSHAgent.AutoLock
+		}
+		if cfg.SSHAgent.Approval != "" {
+			cfg.Approval = cfg.SSHAgent.Approval
+		}
+		if cfg.SSHAgent.ApprovalTTL != "" {
+			cfg.ApprovalTTL = cfg.SSHAgent.ApprovalTTL
+		}
+		if cfg.SSHAgent.CachePublicKeys != nil {
+			cfg.CachePublicKeys = cfg.SSHAgent.CachePublicKeys
+		}
 	}
 
 	if cfg.Socket != "" {

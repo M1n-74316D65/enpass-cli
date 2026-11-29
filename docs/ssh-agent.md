@@ -2,7 +2,17 @@
 
 `enpass-cli` includes a 1Password-style, vault-backed SSH agent that serves SSH keys directly from your Enpass vault(s) without private keys ever touching disk.
 
-## Quick Start
+## One-Command Setup (`ssh-setup`)
+
+For most users, run:
+
+```shell
+enpass-cli ssh-setup
+```
+
+The wizard discovers your vault (or uses `config.toml`), installs the platform auto-start service (`launchd` on macOS, `systemd --user` on Linux), exports your public keys to `~/.ssh/enpass/keys/`, generates `~/.ssh/enpass/config`, and adds `Include ~/.ssh/enpass/config` to `~/.ssh/config`.
+
+## Quick Start (Manual)
 
 ### 1. Save or Generate an SSH Key in Enpass
 
@@ -18,7 +28,7 @@ Or import an existing key file:
 enpass-cli -vault=~/Documents/Enpass/Vaults/primary ssh-import -title="GitHub" -file=~/.ssh/id_ed25519 -tag=ssh
 ```
 
-You can also store keys manually in Enpass in any custom sensitive field or in an item's **Notes** field (if the PEM key is passphrase-protected, store the passphrase in the item's **Password** or **Passphrase** field).
+You can also store keys manually in Enpass in any custom sensitive field, in an item's **Notes** field, or as a vault **attachment** (`.pem`, `.key`, `id_ed25519`, `id_rsa`, etc.). If the PEM key is passphrase-protected, store the passphrase in the item's **Password** or **Passphrase** field.
 
 ### 2. Start the SSH Agent
 
@@ -26,30 +36,27 @@ You can also store keys manually in Enpass in any custom sensitive field or in a
 # macOS (with Touch ID unlock + Touch ID approval prompts)
 enpass-cli -vault=~/Documents/Enpass/Vaults/primary -biometric ssh-agent
 
-# Linux / headless
+# Linux / headless (or OS keyring via -keyring)
 enpass-cli -vault=~/Documents/Enpass/Vaults/primary ssh-agent -tag=ssh -auto-lock=4h
+
+# Using unified ~/.config/enpass-cli/config.toml (or legacy agent.toml)
+enpass-cli ssh-agent
 ```
 
 On macOS and Linux, `ssh-agent` prints the `export SSH_AUTH_SOCK=...` line. On Windows, it listens on the standard Windows OpenSSH named pipe `\\.\pipe\openssh-ssh-agent` (stop/disable the built-in Windows `ssh-agent` service first: `Set-Service -Name ssh-agent -StartupType Disabled; Stop-Service ssh-agent`).
 
-### 3. Configure Your SSH Client (`~/.ssh/config`)
+### 3. Sync SSH Config & Host Bookmarks (`ssh-sync-config`)
 
-Use `enpass-cli` for all hosts or gradually per host:
+Avoid OpenSSH's `MaxAuthTries` (6-key) limit and hand-editing `~/.ssh/config` by running:
 
-```sshconfig
-Host *
-    IdentityAgent ~/.enpass-cli/agent.sock
+```shell
+enpass-cli ssh-sync-config
 ```
 
-On macOS, the default socket path is `~/Library/Caches/enpass-cli/agent.sock`. On Linux, it defaults to `$XDG_RUNTIME_DIR/enpass-cli/agent.sock` (falling back to `~/.enpass-cli/agent.sock`).
-
-To avoid OpenSSH's `MaxAuthTries` (6-key) limit, export `.pub` files with `enpass-cli -vault=... ssh-pub` and pair `IdentityFile` with `IdentitiesOnly yes`:
-
-```sshconfig
-Host github.com
-    IdentityFile ~/.ssh/github.pub
-    IdentitiesOnly yes
-```
+This command:
+1. Exports each matching vault key's public key to `~/.ssh/enpass/keys/<slug>.pub`.
+2. Generates `~/.ssh/enpass/config` with `IdentityAgent` and per-host `IdentityFile` + `IdentitiesOnly yes` blocks (from `[[ssh-keys]]` rules in `config.toml` or `ssh://user@host:port` / `Hostname` / `User` / `Port` fields on Enpass items).
+3. Idempotently prepends `Include ~/.ssh/enpass/config` to `~/.ssh/config`.
 
 Verify loaded keys with:
 
@@ -57,11 +64,14 @@ Verify loaded keys with:
 ssh-add -l
 ```
 
-## Multi-Vault & Key Ordering (`agent.toml`)
+## Multi-Vault, Key Ordering & Bookmarks (`config.toml`)
 
-Create `~/.config/enpass-cli/agent.toml` (or `%LOCALAPPDATA%\enpass-cli\agent.toml` on Windows) to manage multiple vaults, control exact key offer order, and configure authorization policy:
+Use `~/.config/enpass-cli/config.toml` (or legacy `~/.config/enpass-cli/agent.toml`; `%LOCALAPPDATA%\enpass-cli\config.toml` on Windows) to manage multiple vaults, control exact key offer order, pin host bookmarks, and configure authorization policy:
 
 ```toml
+default_vault = "Personal"
+
+[ssh-agent]
 socket = "~/.enpass-cli/agent.sock"
 auto_lock = "4h"
 approval = "per-app"          # "per-app" | "per-request" | "once" | "never"
@@ -71,42 +81,57 @@ cache_public_keys = true
 [[vaults]]
 name = "Personal"
 path = "~/Documents/Enpass/Vaults/primary"
-unlock = "biometric"          # "biometric" | "pin" | "prompt"
+unlock = "biometric"          # "biometric" | "keyring" | "pin" | "prompt"
 
 [[vaults]]
 name = "Work"
 path = "~/Documents/Enpass/Vaults/work"
 keyfile = "~/work.keyfile"
-unlock = "biometric"
+unlock = "keyring"
 
-# Keys are offered in the exact order listed here:
+# Keys are offered in the exact order listed here, with optional host bookmarks:
 [[ssh-keys]]
 item = "GitHub Work"
 vault = "Work"
+hosts = ["github.com"]
+user = "git"
 
 [[ssh-keys]]
 tag = "ssh"
 vault = "Personal"
 ```
 
-Then run `enpass-cli ssh-agent` (or `enpass-cli ssh-agent -agent-config=/path/to/agent.toml`).
+Then run `enpass-cli ssh-agent` (or `enpass-cli -config=/path/to/config.toml ssh-agent`).
 
-## Git Commit Signing
+## Live Agent Control & Diagnostics
 
-Git 2.34+ natively signs commits via any SSH agent:
-
-```shell
-git config --global gpg.format ssh
-git config --global commit.gpgsign true
-git config --global user.signingkey "key::$(enpass-cli -vault=... ssh-pub 'GitHub')"
-```
-
-If you do not want to set `SSH_AUTH_SOCK` globally, point Git's `gpg.ssh.program` at a small wrapper calling `enpass-cli ssh-sign "$@"`:
+Every running `enpass-cli ssh-agent` also opens a `0600` peer-UID-verified control socket (`<agent>.ctl` on Unix, `\\.\pipe\enpass-cli-ssh-agent-ctl` on Windows):
 
 ```shell
-#!/bin/sh
-exec enpass-cli ssh-sign "$@"
+# Show lock state, loaded keys, uptime, and last 20 signing requests (audit log)
+enpass-cli ssh-status
+enpass-cli -json ssh-status
+
+# Force immediate reload of keys from vaults
+enpass-cli ssh-reload
+
+# Immediately lock the agent and zero key material in memory
+enpass-cli ssh-lock
+
+# Run full diagnostic checklist (socket, perms, SSH_AUTH_SOCK, ~/.ssh/config, Git signing)
+enpass-cli ssh-doctor
 ```
+
+## Git Commit Signing (`ssh-git-setup`)
+
+Configure Git 2.34+ SSH commit signing in one command:
+
+```shell
+enpass-cli ssh-git-setup "GitHub"                # global Git config
+enpass-cli ssh-git-setup -local "GitHub Work"    # current repository only
+```
+
+This configures `gpg.format = ssh`, `commit.gpgsign = true`, `user.signingkey`, `gpg.ssh.allowedSignersFile` (`~/.ssh/enpass/allowed_signers`), and a `~/.ssh/enpass/ssh-sign.sh` `gpg.ssh.program` wrapper so Git signs even when `SSH_AUTH_SOCK` is not exported globally.
 
 ## Auto-Start Service Templates
 

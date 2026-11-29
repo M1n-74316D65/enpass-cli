@@ -52,7 +52,8 @@ type PublicKeyInfo struct {
 // LoadedKey pairs public key metadata with its in-memory ssh.Signer.
 type LoadedKey struct {
 	PublicKeyInfo
-	Signer ssh.Signer
+	Signer    ssh.Signer
+	Bookmarks []SSHBookmark
 }
 
 // PeerInfo describes the local OS process connected to the agent socket/pipe,

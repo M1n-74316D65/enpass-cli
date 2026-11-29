@@ -1,9 +1,15 @@
+//go:build windows
+
 package clipboard
 
 import (
-	"github.com/atotto/clipboard"
+	atotto "github.com/atotto/clipboard"
 )
 
-func writeAll(text string) error {
-	return clipboard.WriteAll(text)
+func writeAll(text string, _ bool) error {
+	return atotto.WriteAll(text)
+}
+
+func readAll() (string, error) {
+	return atotto.ReadAll()
 }

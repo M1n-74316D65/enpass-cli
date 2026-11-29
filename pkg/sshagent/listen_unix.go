@@ -69,6 +69,12 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, socketPath string
 		backend.LockAgent()
 	}()
 
+	if stopCtl, ctlErr := startControlListener(ctx, backend, socketPath); ctlErr == nil {
+		defer stopCtl()
+	} else if logger != nil {
+		logger.WithError(ctlErr).Warn("could not start ssh-agent control socket")
+	}
+
 	backend.StartAutoLock(ctx)
 
 	var (

@@ -153,6 +153,13 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 		return nil, fmt.Errorf("could not read vault tags: %w", err)
 	}
 
+	attByItem := make(map[string][]enpass.Attachment)
+	if atts, aerr := vault.GetAttachments(); aerr == nil {
+		for _, a := range atts {
+			attByItem[a.ItemUUID] = append(attByItem[a.ItemUUID], a)
+		}
+	}
+
 	vaultName := opts.VaultName
 	if vaultName == "" {
 		vaultName = vault.VaultInfo().VaultName
@@ -189,7 +196,7 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 			continue
 		}
 
-		signer, ok := extractSignerFromItem(g)
+		signer, ok := extractSignerFromItem(vault, g, attByItem[id])
 		if !ok {
 			continue
 		}
@@ -221,7 +228,8 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 				Tags:        tags,
 				PublicKey:   pub,
 			},
-			Signer: signer,
+			Signer:    signer,
+			Bookmarks: extractBookmarksFromItem(g),
 		})
 	}
 
@@ -280,7 +288,7 @@ func matchesLoadOptions(g *itemGroup, tags []string, opts LoadOptions) bool {
 	return true
 }
 
-func extractSignerFromItem(g *itemGroup) (ssh.Signer, bool) {
+func extractSignerFromItem(vault *enpass.Vault, g *itemGroup, attachments []enpass.Attachment) (ssh.Signer, bool) {
 	type candidate struct {
 		priority int
 		pemBytes []byte
@@ -317,6 +325,22 @@ func extractSignerFromItem(g *itemGroup) (ssh.Signer, bool) {
 		}
 	}
 
+	for _, att := range attachments {
+		if strings.HasSuffix(strings.ToLower(att.Name), ".pub") || att.Size > 64*1024 {
+			continue
+		}
+		raw, err := vault.ReadAttachment(att)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if ContainsPrivateKeyPEM(string(raw)) {
+			if pemBytes := ExtractPrivateKeyPEM(string(raw)); len(pemBytes) > 0 {
+				candidates = append(candidates, candidate{priority: 3, pemBytes: pemBytes})
+			}
+		}
+		clear(raw)
+	}
+
 	defer func() {
 		for _, c := range candidates {
 			clear(c.pemBytes)
@@ -347,4 +371,76 @@ func extractSignerFromItem(g *itemGroup) (ssh.Signer, bool) {
 		}
 	}
 	return nil, false
+}
+
+func extractBookmarksFromItem(g *itemGroup) []SSHBookmark {
+	var (
+		aliases  []string
+		hostName string
+		user     string
+		port     int
+		urlBMs   []SSHBookmark
+	)
+
+	for _, f := range g.fields {
+		if f.Sensitive {
+			continue
+		}
+		val, err := f.Decrypt()
+		if err != nil {
+			continue
+		}
+		val = strings.TrimSpace(val)
+		if val == "" {
+			continue
+		}
+		if u, h, p, ok := ParseSSHURL(val); ok {
+			urlBMs = append(urlBMs, SSHBookmark{
+				Aliases:  []string{h},
+				HostName: h,
+				User:     u,
+				Port:     p,
+			})
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(f.Label)) {
+		case "host", "ssh host", "hosts":
+			for _, tok := range strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+				if tok != "" {
+					aliases = append(aliases, tok)
+				}
+			}
+		case "hostname", "host name":
+			hostName = val
+		case "user", "ssh user":
+			user = val
+		case "port", "ssh port":
+			var p int
+			if _, err := fmt.Sscanf(val, "%d", &p); err == nil && p > 0 {
+				port = p
+			}
+		}
+		if user == "" && (f.Type == "username" || f.Type == "email") {
+			user = val
+		}
+	}
+
+	var out []SSHBookmark
+	if len(aliases) > 0 {
+		out = append(out, SSHBookmark{
+			Aliases:  aliases,
+			HostName: hostName,
+			User:     user,
+			Port:     port,
+		})
+	} else if hostName != "" {
+		out = append(out, SSHBookmark{
+			Aliases:  []string{hostName},
+			HostName: hostName,
+			User:     user,
+			Port:     port,
+		})
+	}
+	out = append(out, urlBMs...)
+	return out
 }

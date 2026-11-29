@@ -52,6 +52,12 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, pipePath string, 
 		backend.LockAgent()
 	}()
 
+	if stopCtl, ctlErr := startControlListener(ctx, backend, pipePath); ctlErr == nil {
+		defer stopCtl()
+	} else if logger != nil {
+		logger.WithError(ctlErr).Warn("could not start ssh-agent control pipe")
+	}
+
 	backend.StartAutoLock(ctx)
 
 	var (

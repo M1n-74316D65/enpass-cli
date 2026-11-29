@@ -15,8 +15,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hazcod/enpass-cli/pkg/daemon"
 	"github.com/hazcod/enpass-cli/pkg/enpass"
 	"github.com/hazcod/enpass-cli/pkg/sshagent"
+	"github.com/hazcod/enpass-cli/pkg/unlock"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/crypto/ssh"
 )
@@ -32,11 +34,11 @@ type vaultSource struct {
 }
 
 // runSSHAgentCommand handles `enpass-cli ssh-agent`. It supports both single-vault
-// CLI invocation (-vault=...) and multi-vault agent.toml configuration (-agent-config=...).
+// CLI invocation (-vault=...) and multi-vault config.toml / agent.toml configuration.
 func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdSSHAgent, flag.ExitOnError)
 	socketFlag := fs.String("socket", "", "Unix socket path (ignored on Windows).")
-	configFlag := fs.String("agent-config", "", "Path to agent.toml configuration file.")
+	configFlag := fs.String("agent-config", "", "Path to config.toml or legacy agent.toml configuration file.")
 	autoLockFlag := fs.String("auto-lock", "", "Idle auto-lock duration (e.g. 4h, 30m, 0 to disable).")
 	approvalFlag := fs.String("approval", "", "Approval mode: per-app, per-request, once, or never.")
 	tagFlag := fs.String("tag", "", "Only serve SSH keys with this Enpass tag.")
@@ -46,9 +48,13 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 
 	var cfg *sshagent.Config
 	configPath := *configFlag
+	if configPath == "" && args.configPath != nil && *args.configPath != "" {
+		configPath = *args.configPath
+	}
 	if configPath == "" && *args.vaultPath == "" {
-		defaultCfg := sshagent.DefaultConfigPath()
-		if defaultCfg != "" {
+		if args.cfgPath != "" {
+			configPath = args.cfgPath
+		} else if defaultCfg := sshagent.DefaultConfigPath(); defaultCfg != "" {
 			if _, err := os.Stat(defaultCfg); err == nil {
 				configPath = defaultCfg
 			}
@@ -63,7 +69,7 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 	}
 
 	if cfg == nil && *args.vaultPath == "" {
-		logger.Fatal("ssh-agent requires -vault=PATH or an agent.toml config (-agent-config=PATH)")
+		logger.Fatal("ssh-agent requires -vault=PATH or a config.toml / agent.toml config (-agent-config=PATH)")
 	}
 
 	// Resolve effective options (CLI flags override agent.toml).
@@ -138,6 +144,8 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 		unlockMode := "prompt"
 		if *args.biometricEnable {
 			unlockMode = "biometric"
+		} else if *args.keyringEnable {
+			unlockMode = "keyring"
 		} else if *args.pinEnable {
 			unlockMode = "pin"
 		}
@@ -257,6 +265,16 @@ func openAndLoadVault(logger *logrus.Logger, args *Args, src *vaultSource, tags 
 	}
 
 	if src.credentials == nil || !src.credentials.IsComplete() {
+		// Check session daemon first for instant unlock.
+		if key, ok := daemon.NewClient("").GetDBKey(src.path); ok && len(key) > 0 {
+			src.credentials = &enpass.VaultCredentials{
+				DBKey:       key,
+				KeyfilePath: src.keyfile,
+			}
+		}
+	}
+
+	if src.credentials == nil || !src.credentials.IsComplete() {
 		if !allowPrompt {
 			return nil, errors.New("vault is locked")
 		}
@@ -267,6 +285,16 @@ func openAndLoadVault(logger *logrus.Logger, args *Args, src *vaultSource, tags 
 				p := src.path
 				tmpArgs.vaultPath = &p
 				src.store = initializeBiometricStore(logger, &tmpArgs)
+			case "keyring":
+				vp, _ := filepath.EvalSymlinks(src.path)
+				if vp == "" {
+					vp = src.path
+				}
+				if ks, kerr := unlock.NewKeyringStore(vp, logger.Level); kerr == nil {
+					src.store = ks
+				} else {
+					logger.WithError(kerr).Warn("could not initialize keyring store; falling back to password prompt")
+				}
 			case "pin":
 				tmpArgs := *args
 				p := src.path
