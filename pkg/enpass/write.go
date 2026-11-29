@@ -592,7 +592,7 @@ func (v *Vault) GetEntryByUUID(entryUUID string) (*Card, error) {
 
 	row := v.db.QueryRow(`
 		SELECT item.uuid, itemfield.type, item.created_at, item.field_updated_at, item.title,
-		       item.subtitle, item.note, item.trashed, item.deleted, item.category,
+		       item.subtitle, item.note, item.trashed, item.archived, item.deleted, item.category,
 		       itemfield.label, itemfield.value, item.key, item.last_used, itemfield.sensitive, item.icon
 		FROM item
 		INNER JOIN itemfield ON item.uuid = itemfield.item_uuid
@@ -603,7 +603,7 @@ func (v *Vault) GetEntryByUUID(entryUUID string) (*Card, error) {
 	var card Card
 	err := row.Scan(
 		&card.UUID, &card.Type, &card.CreatedAt, &card.UpdatedAt, &card.Title,
-		&card.Subtitle, &card.Note, &card.Trashed, &card.Deleted, &card.Category,
+		&card.Subtitle, &card.Note, &card.Trashed, &card.Archived, &card.Deleted, &card.Category,
 		&card.Label, &card.value, &card.itemKey, &card.LastUsed, &card.Sensitive, &card.Icon,
 	)
 	if err != nil {

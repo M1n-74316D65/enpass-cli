@@ -14,7 +14,7 @@ static char *enpasscli_copy_error(NSString *message) {
 	return strdup([message UTF8String]);
 }
 
-int enpasscli_authenticate_biometric(const char *reasonChars, char **errorOut) {
+int enpasscli_authenticate_biometric(const char *reasonChars, int allowPasscodeFallback, char **errorOut) {
 	@autoreleasepool {
 		if (errorOut != NULL) {
 			*errorOut = NULL;
@@ -27,7 +27,9 @@ int enpasscli_authenticate_biometric(const char *reasonChars, char **errorOut) {
 
 		LAContext *context = [[LAContext alloc] init];
 		NSError *canEvaluateError = nil;
-		LAPolicy policy = LAPolicyDeviceOwnerAuthenticationWithBiometrics;
+		LAPolicy policy = allowPasscodeFallback
+			? LAPolicyDeviceOwnerAuthentication
+			: LAPolicyDeviceOwnerAuthenticationWithBiometrics;
 		if (![context canEvaluatePolicy:policy error:&canEvaluateError]) {
 			if (errorOut != NULL) {
 				*errorOut = enpasscli_copy_error([canEvaluateError localizedDescription]);

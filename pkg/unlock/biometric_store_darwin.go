@@ -11,7 +11,7 @@ package unlock
 #include <Security/Security.h>
 #include <stdlib.h>
 
-int enpasscli_authenticate_biometric(const char *reasonChars, char **errorOut);
+int enpasscli_authenticate_biometric(const char *reasonChars, int allowPasscodeFallback, char **errorOut);
 
 static CFStringRef enpasscli_cf_string(const char *value) {
 	if (value == NULL) {
@@ -276,11 +276,21 @@ func keychainError(operation string, status C.OSStatus) error {
 }
 
 func authenticateBiometric(reason string) error {
+	return AuthenticateBiometric(reason, false)
+}
+
+// AuthenticateBiometric prompts for macOS Touch ID (and optionally Apple Watch / device passcode).
+func AuthenticateBiometric(reason string, allowPasscodeFallback bool) error {
 	reasonChars := C.CString(reason)
 	defer C.free(unsafe.Pointer(reasonChars))
 
+	fallback := C.int(0)
+	if allowPasscodeFallback {
+		fallback = 1
+	}
+
 	var errorChars *C.char
-	if C.enpasscli_authenticate_biometric(reasonChars, &errorChars) == 1 {
+	if C.enpasscli_authenticate_biometric(reasonChars, fallback, &errorChars) == 1 {
 		return nil
 	}
 	if errorChars == nil {

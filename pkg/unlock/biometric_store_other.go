@@ -26,3 +26,8 @@ func (store *BiometricStore) Write(_ []byte) error {
 func (store *BiometricStore) Clean() error {
 	return errors.New("biometric unlock is only supported on macOS")
 }
+
+// AuthenticateBiometric prompts for macOS Touch ID / device passcode authentication.
+func AuthenticateBiometric(_ string, _ bool) error {
+	return errors.New("biometric authentication is only supported on macOS")
+}

@@ -36,8 +36,13 @@ const (
 	cmdEdit    = "edit"
 	cmdTrash   = "trash"
 	cmdRestore = "restore"
-	cmdDelete  = "delete"
-	cmdEnv     = "env"
+	cmdDelete    = "delete"
+	cmdEnv       = "env"
+	cmdSSHAgent  = "ssh-agent"
+	cmdSSHImport = "ssh-import"
+	cmdSSHKeygen = "ssh-keygen"
+	cmdSSHPub    = "ssh-pub"
+	cmdSSHSign   = "ssh-sign"
 
 	// defaults
 	defaultLogLevel        = logrus.InfoLevel
@@ -53,6 +58,7 @@ var (
 		cmdVersion: {}, cmdHelp: {}, cmdDryRun: {}, cmdList: {},
 		cmdShow: {}, cmdCopy: {}, cmdPass: {}, cmdUi: {},
 		cmdCreate: {}, cmdEdit: {}, cmdTrash: {}, cmdRestore: {}, cmdDelete: {}, cmdEnv: {},
+		cmdSSHAgent: {}, cmdSSHImport: {}, cmdSSHKeygen: {}, cmdSSHPub: {}, cmdSSHSign: {},
 	}
 )
 
@@ -150,6 +156,11 @@ func printHelp() {
 	fmt.Println("  trash <filter>    Move entry to trash")
 	fmt.Println("  restore <filter>  Restore entry from trash")
 	fmt.Println("  delete <filter>   Permanently delete entry")
+	fmt.Println("  ssh-agent         Run a vault-backed SSH agent (1Password-style)")
+	fmt.Println("  ssh-import        Import an existing SSH private key into the vault")
+	fmt.Println("  ssh-keygen        Generate a new SSH key directly into the vault")
+	fmt.Println("  ssh-pub [filter]  Print OpenSSH public keys stored in the vault")
+	fmt.Println("  ssh-sign          Git gpg.ssh.program wrapper using enpass-cli's agent")
 	fmt.Println("  dryrun            Test vault opening")
 	fmt.Println("  version           Print version")
 	fmt.Println("  help              Print this help")
@@ -989,6 +1000,12 @@ func main() {
 			filepath.Base(os.Args[0]), runtime.GOARCH, runtime.GOOS, version,
 		)
 		return
+	case cmdSSHAgent:
+		runSSHAgentCommand(logger, args)
+		return
+	case cmdSSHSign:
+		runSSHSignCommand(logger, args)
+		return
 	}
 
 	vault, err := enpass.NewVault(*args.vaultPath, logger.Level)
@@ -1051,6 +1068,12 @@ func main() {
 		envEntries(logger, vault, args)
 	case cmdDelete:
 		deleteEntry(logger, vault, args)
+	case cmdSSHImport:
+		runSSHImportCommand(logger, vault, args)
+	case cmdSSHKeygen:
+		runSSHKeygenCommand(logger, vault, args)
+	case cmdSSHPub:
+		runSSHPubCommand(logger, vault, args)
 	default:
 		logger.WithField("command", args.command).Fatal("unknown command")
 	}

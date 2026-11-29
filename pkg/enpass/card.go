@@ -68,6 +68,7 @@ type Card struct {
 	Subtitle  string
 	Note      string
 	Trashed   int64
+	Archived  int64
 	Deleted   int64
 	Category  string
 	Label     string
@@ -85,6 +86,10 @@ func (c *Card) IsTrashed() bool {
 	return c.Trashed != 0
 }
 
+func (c *Card) IsArchived() bool {
+	return c.Archived != 0
+}
+
 func (c *Card) IsDeleted() bool {
 	return c.Deleted != 0
 }
@@ -95,21 +100,23 @@ func (c *Card) Decrypt() (string, error) {
 		return "", nil
 	}
 
-	// Intercept non-password item fields, their value isn't encrypted
-	if c.Type != "password" {
+	// Enpass encrypts password fields and any custom/template field marked
+	// sensitive = 1 with item.key (AES-256-GCM). TOTP fields are stored in
+	// plaintext in the database even though the CLI treats them as sensitive.
+	if c.Type != "password" && (!c.Sensitive || c.Type == "totp") {
 		return c.value, nil
 	}
 
-	// The key object is saved in binary from and actually consists of the
+	// If you deleted an item from Enpass, it stays in the database, but the
+	// entries are cleared. The key blob must hold a 32-byte AES key + 12-byte GCM nonce.
+	if len(c.itemKey) < 44 {
+		return "", errors.New("this item has been deleted or has an invalid key")
+	}
+
+	// The key object is saved in binary form and actually consists of the
 	// AES key (32 bytes) and a nonce (12 bytes) for GCM
 	key := c.itemKey[:32]
 	nonce := c.itemKey[32:]
-
-	// If you deleted an item from Enpass, it stays in the database, but the
-	// entries are cleared
-	if len(nonce) == 0 {
-		return "", errors.New("this item has been deleted")
-	}
 
 	// The value object holds the ciphertext (same length as plaintext) +
 	// (authentication) tag (16 bytes) and is stored in hex

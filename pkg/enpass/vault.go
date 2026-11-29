@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	// sqlcipher is necessary for sqlite crypto support
 	_ "github.com/mutecomm/go-sqlcipher"
@@ -92,19 +93,54 @@ func NewVault(vaultPath string, logLevel logrus.Level) (*Vault, error) {
 	return &v, nil
 }
 
-func (v *Vault) openEncryptedDatabase(path string, dbKey []byte) (err error) {
+// VaultInfo returns the metadata loaded from vault.json.
+func (v *Vault) VaultInfo() VaultInfo {
+	return v.vaultInfo
+}
+
+// ModTime returns the most recent modification time of vault.json and vault.enpassdb.
+func (v *Vault) ModTime() (time.Time, error) {
+	dbStat, err := os.Stat(v.databaseFilename)
+	if err != nil {
+		return time.Time{}, errors.Wrap(err, "could not stat vault database")
+	}
+	mod := dbStat.ModTime()
+	if infoStat, err := os.Stat(v.vaultInfoFilename); err == nil && infoStat.ModTime().After(mod) {
+		mod = infoStat.ModTime()
+	}
+	return mod, nil
+}
+
+func escapeSQLiteURIPath(path string) string {
+	// Per SQLite URI filename rules, '?' and '#' must be percent-encoded.
+	r := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23")
+	return r.Replace(filepath.ToSlash(path))
+}
+
+func (v *Vault) openEncryptedDatabase(path string, dbKey []byte, readOnly bool) (err error) {
 	// The raw key for the sqlcipher database is given
 	// by the first 64 characters of the hex-encoded key
 	hexKey := hex.EncodeToString(dbKey)[:masterKeyLength]
 
 	// Try SQLCipher v4 first (Enpass 6.8+), then fall back to v3 for older databases
 	for _, cipherVersion := range []int{4, 3} {
-		dbName := fmt.Sprintf(
-			"%s?_pragma_key=x'%s'&_pragma_cipher_compatibility=%d",
-			path,
-			hexKey,
-			cipherVersion,
-		)
+		var dbName string
+		if readOnly {
+			// go-sqlcipher only honors mode=ro when the DSN uses the file: URI prefix.
+			dbName = fmt.Sprintf(
+				"file:%s?mode=ro&_busy_timeout=5000&_pragma_key=x'%s'&_pragma_cipher_compatibility=%d",
+				escapeSQLiteURIPath(path),
+				hexKey,
+				cipherVersion,
+			)
+		} else {
+			dbName = fmt.Sprintf(
+				"%s?_busy_timeout=5000&_pragma_key=x'%s'&_pragma_cipher_compatibility=%d",
+				path,
+				hexKey,
+				cipherVersion,
+			)
+		}
 
 		v.db, err = sql.Open("sqlite3", dbName)
 		if err != nil {
@@ -179,13 +215,23 @@ func (v *Vault) generateAndSetDBKey(credentials *VaultCredentials) error {
 
 // Open : setup a connection to the Enpass database. Call this before doing anything.
 func (v *Vault) Open(credentials *VaultCredentials) error {
+	return v.open(credentials, false)
+}
+
+// OpenReadOnly opens the Enpass database in SQLite read-only mode so long-running
+// consumers (such as the SSH agent) do not contend with Enpass desktop sync writes.
+func (v *Vault) OpenReadOnly(credentials *VaultCredentials) error {
+	return v.open(credentials, true)
+}
+
+func (v *Vault) open(credentials *VaultCredentials, readOnly bool) error {
 	v.logger.Debug("generating database key")
 	if err := v.generateAndSetDBKey(credentials); err != nil {
 		return errors.Wrap(err, "could not generate database key")
 	}
 
 	v.logger.Debug("opening encrypted database")
-	if err := v.openEncryptedDatabase(v.databaseFilename, credentials.DBKey); err != nil {
+	if err := v.openEncryptedDatabase(v.databaseFilename, credentials.DBKey, readOnly); err != nil {
 		return errors.Wrap(err, "could not open encrypted database")
 	}
 
@@ -208,8 +254,44 @@ func (v *Vault) Open(credentials *VaultCredentials) error {
 func (v *Vault) Close() {
 	if v.db != nil {
 		err := v.db.Close()
+		v.db = nil
 		v.logger.WithError(err).Debug("closed vault")
 	}
+}
+
+// GetItemTags returns all active tags (stored in Enpass's folder / folder_items tables)
+// grouped by item UUID.
+func (v *Vault) GetItemTags() (map[string][]string, error) {
+	if v.db == nil {
+		return nil, errors.New("vault is not initialized")
+	}
+
+	rows, err := v.db.Query(`
+		SELECT fi.item_uuid, f.title
+		FROM folder_items fi
+		INNER JOIN folder f ON f.uuid = fi.folder_uuid
+		WHERE fi.deleted = 0 AND f.deleted = 0
+		ORDER BY fi.item_uuid, f.title
+	`)
+	if err != nil {
+		return nil, errors.Wrap(err, "could not retrieve item tags from database")
+	}
+	defer rows.Close()
+
+	tags := make(map[string][]string)
+	for rows.Next() {
+		var itemUUID, title string
+		if err := rows.Scan(&itemUUID, &title); err != nil {
+			return nil, errors.Wrap(err, "could not read item tag from database")
+		}
+		if title != "" {
+			tags[itemUUID] = append(tags[itemUUID], title)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, errors.Wrap(err, "error iterating item tags")
+	}
+	return tags, nil
 }
 
 // GetEntries : return the cardType entries in the Enpass database filtered by filters.
@@ -236,7 +318,7 @@ func (v *Vault) GetEntries(cardType string, filters []string) ([]Card, error) {
 		// read the database columns into Card object
 		if err := rows.Scan(
 			&card.UUID, &card.Type, &card.CreatedAt, &card.UpdatedAt, &card.Title,
-			&card.Subtitle, &card.Note, &card.Trashed, &card.Deleted, &card.Category,
+			&card.Subtitle, &card.Note, &card.Trashed, &card.Archived, &card.Deleted, &card.Category,
 			&card.Label, &card.value, &card.itemKey, &card.LastUsed, &card.Sensitive, &card.Icon,
 		); err != nil {
 			return nil, errors.Wrap(err, "could not read card from database")
@@ -290,7 +372,7 @@ func (v *Vault) GetAllFields(cardType string, filters []string) ([]Card, error) 
 		var card Card
 		if err := rows.Scan(
 			&card.UUID, &card.Type, &card.CreatedAt, &card.UpdatedAt, &card.Title,
-			&card.Subtitle, &card.Note, &card.Trashed, &card.Deleted, &card.Category,
+			&card.Subtitle, &card.Note, &card.Trashed, &card.Archived, &card.Deleted, &card.Category,
 			&card.Label, &card.value, &card.itemKey, &card.LastUsed, &card.Sensitive, &card.Icon,
 		); err != nil {
 			return nil, errors.Wrap(err, "could not read card from database")
@@ -335,7 +417,7 @@ func (v *Vault) GetEntry(cardType string, filters []string, unique bool) (*Card,
 func (v *Vault) executeEntryQuery(cardType string, filters []string) (*sql.Rows, error) {
 	query := `
 		SELECT uuid, type, created_at, field_updated_at, title,
-		       subtitle, note, trashed, item.deleted, category,
+		       subtitle, note, trashed, archived, item.deleted, category,
 		       label, value, key, last_used, sensitive, item.icon
 		FROM item
 		INNER JOIN itemfield ON uuid = item_uuid
