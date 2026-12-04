@@ -55,7 +55,7 @@ type VaultCredentials struct {
 }
 
 func (credentials *VaultCredentials) IsComplete() bool {
-	return credentials.Password != "" || credentials.DBKey != nil
+	return credentials.Password != "" || len(credentials.DBKey) > 0
 }
 
 // NewVault : Create new instance of vault and load vault info
@@ -70,7 +70,9 @@ func NewVault(vaultPath string, logLevel logrus.Level) (*Vault, error) {
 		return nil, errors.New("empty vault path provided")
 	}
 
-	vaultPath, _ = filepath.EvalSymlinks(vaultPath)
+	if resolved, err := filepath.EvalSymlinks(vaultPath); err == nil && resolved != "" {
+		vaultPath = resolved
+	}
 	v.databaseFilename = filepath.Join(vaultPath, vaultFileName)
 	v.vaultInfoFilename = filepath.Join(vaultPath, vaultInfoFileName)
 	v.logger.Debug("checking provided vault paths")
@@ -118,6 +120,9 @@ func escapeSQLiteURIPath(path string) string {
 }
 
 func (v *Vault) openEncryptedDatabase(path string, dbKey []byte, readOnly bool) (err error) {
+	if len(dbKey) < masterKeyLength/2 {
+		return errors.Errorf("invalid database key length: %d", len(dbKey))
+	}
 	// The raw key for the sqlcipher database is given
 	// by the first 64 characters of the hex-encoded key
 	hexKey := hex.EncodeToString(dbKey)[:masterKeyLength]
@@ -135,8 +140,8 @@ func (v *Vault) openEncryptedDatabase(path string, dbKey []byte, readOnly bool) 
 			)
 		} else {
 			dbName = fmt.Sprintf(
-				"%s?_busy_timeout=5000&_pragma_key=x'%s'&_pragma_cipher_compatibility=%d",
-				path,
+				"file:%s?_busy_timeout=5000&_pragma_key=x'%s'&_pragma_cipher_compatibility=%d",
+				escapeSQLiteURIPath(path),
 				hexKey,
 				cipherVersion,
 			)
@@ -197,6 +202,7 @@ func (v *Vault) generateAndSetDBKey(credentials *VaultCredentials) error {
 	if err != nil {
 		return errors.Wrap(err, "could not generate vault unlock key")
 	}
+	defer clear(masterPassword)
 
 	v.logger.Debug("extracting salt from database")
 	keySalt, err := v.extractSalt()
@@ -242,8 +248,10 @@ func (v *Vault) open(credentials *VaultCredentials, readOnly bool) error {
 		WHERE type='table' AND name='item'
 	`).Scan(&tableName)
 	if err != nil {
+		v.Close()
 		return errors.Wrap(err, "could not connect to database")
 	} else if tableName != "item" {
+		v.Close()
 		return errors.New("could not connect to database")
 	}
 
@@ -309,8 +317,9 @@ func (v *Vault) GetEntries(cardType string, filters []string) ([]Card, error) {
 	}
 	defer rows.Close()
 
-	// Use a map to deduplicate cards by UUID, keeping the sensitive field (password)
+	// Use a map to deduplicate cards by UUID while preserving query order.
 	cardMap := make(map[string]Card)
+	order := make([]string, 0)
 
 	for rows.Next() {
 		var card Card
@@ -335,6 +344,7 @@ func (v *Vault) GetEntries(cardType string, filters []string) ([]Card, error) {
 			// Otherwise keep the existing card
 		} else {
 			cardMap[card.UUID] = card
+			order = append(order, card.UUID)
 		}
 	}
 
@@ -342,10 +352,10 @@ func (v *Vault) GetEntries(cardType string, filters []string) ([]Card, error) {
 		return nil, errors.Wrap(err, "error iterating database rows")
 	}
 
-	// Convert map to slice
-	cards := make([]Card, 0, len(cardMap))
-	for _, card := range cardMap {
-		cards = append(cards, card)
+	// Convert map to slice in deterministic query order.
+	cards := make([]Card, 0, len(order))
+	for _, id := range order {
+		cards = append(cards, cardMap[id])
 	}
 
 	return cards, nil
@@ -388,6 +398,55 @@ func (v *Vault) GetAllFields(cardType string, filters []string) ([]Card, error) 
 	return cards, nil
 }
 
+// GetAllItemsWithFields returns every active item together with its active fields
+// using a LEFT JOIN so items without itemfield rows (e.g. note-only or attachment-only
+// items) are still returned once with empty field attributes.
+func (v *Vault) GetAllItemsWithFields() ([]Card, error) {
+	if v.db == nil {
+		return nil, errors.New("vault is not initialized")
+	}
+
+	rows, err := v.db.Query(`
+		SELECT item.uuid, COALESCE(itemfield.type, ''), item.created_at,
+		       COALESCE(item.field_updated_at, 0), item.title,
+		       COALESCE(item.subtitle, ''), COALESCE(item.note, ''),
+		       item.trashed, item.archived, item.deleted, COALESCE(item.category, ''),
+		       COALESCE(itemfield.label, ''), COALESCE(itemfield.value, ''),
+		       item.key, COALESCE(item.last_used, 0),
+		       COALESCE(itemfield.sensitive, 0), COALESCE(item.icon, '')
+		FROM item
+		LEFT JOIN itemfield ON item.uuid = itemfield.item_uuid AND itemfield.deleted = 0
+		WHERE item.deleted = 0
+		ORDER BY item.uuid, itemfield.orde
+	`)
+	if err != nil {
+		return nil, errors.Wrap(err, "could not retrieve items from database")
+	}
+	defer rows.Close()
+
+	cards := make([]Card, 0)
+	for rows.Next() {
+		var card Card
+		var sensitiveInt int
+		if err := rows.Scan(
+			&card.UUID, &card.Type, &card.CreatedAt, &card.UpdatedAt, &card.Title,
+			&card.Subtitle, &card.Note, &card.Trashed, &card.Archived, &card.Deleted, &card.Category,
+			&card.Label, &card.value, &card.itemKey, &card.LastUsed, &sensitiveInt, &card.Icon,
+		); err != nil {
+			return nil, errors.Wrap(err, "could not read item from database")
+		}
+		card.Sensitive = sensitiveInt != 0
+		card.RawValue = card.value
+		cards = append(cards, card)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.Wrap(err, "error iterating item rows")
+	}
+
+	return cards, nil
+}
+
 func (v *Vault) GetEntry(cardType string, filters []string, unique bool) (*Card, error) {
 	cards, err := v.GetEntries(cardType, filters)
 	if err != nil {
@@ -414,7 +473,33 @@ func (v *Vault) GetEntry(cardType string, filters []string, unique bool) (*Card,
 	return ret, nil
 }
 
+var allowedFilterFields = map[string]string{
+	"title":           "item.title",
+	"item.title":      "item.title",
+	"subtitle":        "item.subtitle",
+	"item.subtitle":   "item.subtitle",
+	"note":            "item.note",
+	"item.note":       "item.note",
+	"label":           "itemfield.label",
+	"itemfield.label": "itemfield.label",
+	"category":        "item.category",
+	"item.category":   "item.category",
+	"uuid":            "item.uuid",
+	"item.uuid":       "item.uuid",
+	"type":            "itemfield.type",
+	"itemfield.type":  "itemfield.type",
+}
+
 func (v *Vault) executeEntryQuery(cardType string, filters []string) (*sql.Rows, error) {
+	resolvedFields := make([]string, 0, len(v.FilterFields))
+	for _, field := range v.FilterFields {
+		col, ok := allowedFilterFields[strings.ToLower(strings.TrimSpace(field))]
+		if !ok {
+			return nil, errors.Errorf("invalid filter field %q", field)
+		}
+		resolvedFields = append(resolvedFields, col)
+	}
+
 	query := `
 		SELECT uuid, type, created_at, field_updated_at, title,
 		       subtitle, note, trashed, archived, item.deleted, category,
@@ -434,11 +519,11 @@ func (v *Vault) executeEntryQuery(cardType string, filters []string) (*sql.Rows,
 	filterWhere := []string{}
 	for _, filter := range filters {
 		fq := "(0"
-		for _, field := range v.FilterFields {
+		for _, col := range resolvedFields {
 			if v.FilterExact {
-				fq += " + (lower(" + field + ") = ?)"
+				fq += " + (lower(" + col + ") = ?)"
 			} else {
-				fq += " + instr(lower(" + field + "), ?)"
+				fq += " + instr(lower(" + col + "), ?)"
 			}
 			values = append(values, strings.ToLower(filter))
 		}

@@ -22,7 +22,7 @@ func runGenerateCommand(logger *logrus.Logger, args *Args) {
 	capitalize := fs.Bool("capitalize", false, "Capitalize each word in passphrase mode.")
 	addNumber := fs.Bool("number", false, "Append a random number in passphrase mode.")
 	copyFlag := fs.Bool("copy", false, "Copy generated secret to clipboard.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse generate flags")
 	}
 

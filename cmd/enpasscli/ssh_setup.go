@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"flag"
 	"fmt"
 	"net"
@@ -11,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/hazcod/enpass-cli/pkg/config"
 	"github.com/hazcod/enpass-cli/pkg/enpass"
@@ -40,7 +43,7 @@ func resolveAgentSocketForCLI(args *Args, flagSocket string) string {
 func runSSHControlAction(logger *logrus.Logger, args *Args, action string) {
 	fs := flag.NewFlagSet(args.command, flag.ExitOnError)
 	socketFlag := fs.String("socket", "", "SSH agent socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse flags")
 	}
 
@@ -94,7 +97,7 @@ func runSSHSyncConfigCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdSSHSyncConfig, flag.ExitOnError)
 	socketFlag := fs.String("socket", "", "SSH agent socket path.")
 	sshDirFlag := fs.String("ssh-dir", "", "Target ~/.ssh directory (defaults to ~/.ssh).")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-sync-config flags")
 	}
 
@@ -171,7 +174,7 @@ func runSSHGitSetupCommand(logger *logrus.Logger, vault *enpass.Vault, args *Arg
 	local := fs.Bool("local", false, "Configure only the current Git repository (--local instead of --global).")
 	email := fs.String("email", "", "Email identity for allowed_signers (defaults to git config user.email).")
 	socketFlag := fs.String("socket", "", "SSH agent socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-git-setup flags")
 	}
 
@@ -182,6 +185,13 @@ func runSSHGitSetupCommand(logger *logrus.Logger, vault *enpass.Vault, args *Arg
 	keys, err := sshagent.LoadKeysFromVault(vault, opts)
 	if err != nil || len(keys) == 0 {
 		logger.Fatal("no matching SSH key found in vault")
+	}
+	if len(keys) > 1 {
+		titles := make([]string, 0, len(keys))
+		for _, k := range keys {
+			titles = append(titles, fmt.Sprintf("%q (%s)", k.ItemTitle, k.Fingerprint))
+		}
+		logger.Fatalf("multiple SSH keys match (%s); specify a unique key title or UUID", strings.Join(titles, ", "))
 	}
 	chosen := keys[0]
 	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(chosen.PublicKey)))
@@ -202,6 +212,9 @@ func runSSHGitSetupCommand(logger *logrus.Logger, vault *enpass.Vault, args *Arg
 			userEmail = strings.TrimSpace(string(out))
 		}
 	}
+	if strings.IndexFunc(userEmail, func(r rune) bool { return unicode.IsSpace(r) || r < 0x20 || r == 0x7f }) >= 0 {
+		logger.Fatalf("invalid email %q: must not contain whitespace or control characters", userEmail)
+	}
 
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -215,10 +228,28 @@ func runSSHGitSetupCommand(logger *logrus.Logger, vault *enpass.Vault, args *Arg
 	// Write allowed_signers if email is known.
 	allowedPath := filepath.Join(enpassSSHDir, "allowed_signers")
 	if userEmail != "" {
-		entry := fmt.Sprintf("%s %s\n", userEmail, pubLine)
-		existing, _ := os.ReadFile(allowedPath)
-		if !strings.Contains(string(existing), pubLine) {
-			_ = os.WriteFile(allowedPath, append(existing, []byte(entry)...), 0o600)
+		entry := fmt.Sprintf("%s %s", userEmail, pubLine)
+		existingBytes, err := os.ReadFile(allowedPath)
+		if err != nil && !os.IsNotExist(err) {
+			logger.WithError(err).Fatal("could not read allowed_signers")
+		}
+		alreadyPresent := false
+		for _, line := range strings.Split(strings.ReplaceAll(string(existingBytes), "\r\n", "\n"), "\n") {
+			if strings.TrimSpace(line) == entry {
+				alreadyPresent = true
+				break
+			}
+		}
+		if !alreadyPresent {
+			var buf bytes.Buffer
+			buf.Write(existingBytes)
+			if len(existingBytes) > 0 && existingBytes[len(existingBytes)-1] != '\n' {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(entry + "\n")
+			if err := writeFileAtomic(allowedPath, buf.Bytes(), 0o600); err != nil {
+				logger.WithError(err).Fatal("could not write allowed_signers")
+			}
 		}
 	}
 
@@ -227,8 +258,9 @@ func runSSHGitSetupCommand(logger *logrus.Logger, vault *enpass.Vault, args *Arg
 	sock := resolveAgentSocketForCLI(args, *socketFlag)
 	wrapperPath := filepath.Join(enpassSSHDir, "ssh-sign.sh")
 	if runtime.GOOS != "windows" && exePath != "" {
-		script := fmt.Sprintf("#!/bin/sh\nexport ENPASS_SSH_AUTH_SOCK=%q\nexec %q ssh-sign \"$@\"\n", sock, exePath)
-		if err := os.WriteFile(wrapperPath, []byte(script), 0o700); err != nil {
+		script := fmt.Sprintf("#!/bin/sh\nexport ENPASS_SSH_AUTH_SOCK='%s'\nexec '%s' ssh-sign \"$@\"\n",
+			shellQuote(sock), shellQuote(exePath))
+		if err := writeFileAtomic(wrapperPath, []byte(script), 0o700); err != nil {
 			logger.WithError(err).Fatal("could not write ssh-sign wrapper script")
 		}
 	}
@@ -252,11 +284,22 @@ func runSSHGitSetupCommand(logger *logrus.Logger, vault *enpass.Vault, args *Arg
 	fmt.Printf("Configured Git (%s) SSH commit signing with key %q (%s)\n", scopeFlag, chosen.ItemTitle, chosen.Fingerprint)
 }
 
+func xmlEscapeString(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+func systemdEscapeArg(s string) string {
+	s = strings.NewReplacer(`\`, `\\`, `"`, `\"`, `%`, `%%`).Replace(s)
+	return `"` + s + `"`
+}
+
 func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdSSHSetup, flag.ExitOnError)
 	uninstall := fs.Bool("uninstall", false, "Uninstall the OS autostart service.")
 	socketFlag := fs.String("socket", "", "SSH agent socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-setup flags")
 	}
 
@@ -269,17 +312,33 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
 		logger.WithError(err).Fatal("could not determine home directory")
 	}
 
+	serviceArgs := []string{"ssh-agent"}
+	if *socketFlag != "" {
+		serviceArgs = append(serviceArgs, "-socket="+config.ExpandPath(*socketFlag))
+	}
+	if args.configPath != nil && *args.configPath != "" {
+		serviceArgs = append(serviceArgs, "-config="+config.ExpandPath(*args.configPath))
+	}
+
+	managedCfg := filepath.Join(home, ".ssh", "enpass", "config")
+
 	switch runtime.GOOS {
 	case "darwin":
 		plistPath := filepath.Join(home, "Library", "LaunchAgents", "com.enpass-cli.ssh-agent.plist")
 		if *uninstall {
 			_ = exec.Command("launchctl", "unload", plistPath).Run()
 			_ = os.Remove(plistPath)
-			fmt.Printf("Removed macOS LaunchAgent %s\n", plistPath)
+			_ = os.Remove(managedCfg)
+			fmt.Printf("Removed macOS LaunchAgent %s and %s\n", plistPath, managedCfg)
 			return
 		}
 		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 			logger.WithError(err).Fatal("could not create LaunchAgents dir")
+		}
+		var progArgs strings.Builder
+		fmt.Fprintf(&progArgs, "        <string>%s</string>\n", xmlEscapeString(exe))
+		for _, a := range serviceArgs {
+			fmt.Fprintf(&progArgs, "        <string>%s</string>\n", xmlEscapeString(a))
 		}
 		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -289,9 +348,7 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
     <string>com.enpass-cli.ssh-agent</string>
     <key>ProgramArguments</key>
     <array>
-        <string>%s</string>
-        <string>ssh-agent</string>
-    </array>
+%s    </array>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
     <key>RunAtLoad</key>
@@ -300,8 +357,8 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
     <true/>
 </dict>
 </plist>
-`, exe)
-		if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+`, progArgs.String())
+		if err := writeFileAtomic(plistPath, []byte(plist), 0o644); err != nil {
 			logger.WithError(err).Fatal("could not write launchd plist")
 		}
 		fmt.Printf("Installed macOS LaunchAgent (Aqua session for Touch ID): %s\n", plistPath)
@@ -312,38 +369,58 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
 		if *uninstall {
 			_ = exec.Command("systemctl", "--user", "disable", "--now", "enpass-ssh-agent.service").Run()
 			_ = os.Remove(unitPath)
-			fmt.Printf("Removed systemd user unit %s\n", unitPath)
+			_ = os.Remove(managedCfg)
+			fmt.Printf("Removed systemd user unit %s and %s\n", unitPath, managedCfg)
 			return
 		}
 		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
 			logger.WithError(err).Fatal("could not create systemd user dir")
 		}
+		execParts := make([]string, 0, 1+len(serviceArgs))
+		execParts = append(execParts, systemdEscapeArg(exe))
+		for _, a := range serviceArgs {
+			execParts = append(execParts, systemdEscapeArg(a))
+		}
 		unit := fmt.Sprintf(`[Unit]
 Description=enpass-cli SSH Agent
 
 [Service]
-ExecStart=%s ssh-agent
+ExecStart=%s
 Restart=on-failure
 
 [Install]
 WantedBy=default.target
-`, exe)
-		if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+`, strings.Join(execParts, " "))
+		if err := writeFileAtomic(unitPath, []byte(unit), 0o644); err != nil {
 			logger.WithError(err).Fatal("could not write systemd user unit")
 		}
 		fmt.Printf("Installed systemd user service: %s\n", unitPath)
 		fmt.Println("Enable and start with: systemctl --user daemon-reload && systemctl --user enable --now enpass-ssh-agent.service")
 
 	case "windows":
+		if *uninstall {
+			_ = os.Remove(managedCfg)
+			fmt.Printf("Removed %s (remove the EnpassSSHAgent scheduled task via: schtasks /Delete /TN \"EnpassSSHAgent\" /F)\n", managedCfg)
+			return
+		}
 		fmt.Println("On Windows:")
 		fmt.Println("  1. Stop & disable the built-in OpenSSH agent service (Administrator PowerShell):")
 		fmt.Println("       Set-Service -Name ssh-agent -StartupType Disabled; Stop-Service ssh-agent")
-		fmt.Printf("  2. Register logon task:\n       schtasks /Create /TN \"EnpassSSHAgent\" /TR \"\\\"%s\\\" ssh-agent\" /SC ONLOGON /F\n", exe)
+		fmt.Printf("  2. Register logon task:\n       schtasks /Create /TN \"EnpassSSHAgent\" /TR \"\\\"%s\\\" %s\" /SC ONLOGON /F\n", exe, strings.Join(serviceArgs, " "))
 	}
 
 	if !*uninstall {
 		sock := resolveAgentSocketForCLI(args, *socketFlag)
-		if managedPath, _, err := sshagent.SyncSSHConfig(nil, nil, sock, ""); err == nil {
+		if _, statErr := os.Stat(managedCfg); statErr == nil {
+			if err := sshagent.EnsureSSHConfigInclude(""); err != nil {
+				logger.WithError(err).Fatal("could not update ~/.ssh/config Include")
+			}
+			fmt.Printf("Preserved existing %s and ensured ~/.ssh/config Include (run 'enpass-cli ssh-sync-config' to refresh)\n", managedCfg)
+		} else {
+			managedPath, _, err := sshagent.SyncSSHConfig(nil, nil, sock, "")
+			if err != nil {
+				logger.WithError(err).Fatal("could not configure ~/.ssh/enpass/config")
+			}
 			fmt.Printf("Updated SSH client config include via %s (run 'enpass-cli ssh-sync-config' after adding keys/bookmarks)\n", managedPath)
 		}
 	}
@@ -352,7 +429,7 @@ WantedBy=default.target
 func runSSHDoctorCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdSSHDoctor, flag.ExitOnError)
 	socketFlag := fs.String("socket", "", "SSH agent socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-doctor flags")
 	}
 

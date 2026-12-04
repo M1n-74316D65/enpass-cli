@@ -1,10 +1,10 @@
-//go:build darwin
-// +build darwin
+//go:build darwin && cgo
+// +build darwin,cgo
 
 package unlock
 
 /*
-#cgo CFLAGS: -fblocks
+#cgo CFLAGS: -fblocks -fobjc-arc
 #cgo LDFLAGS: -framework CoreFoundation -framework Security -framework Foundation -framework LocalAuthentication
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -115,7 +115,8 @@ static OSStatus enpasscli_keychain_set(const char *serviceChars, const char *acc
 		return errSecAllocate;
 	}
 	CFDictionarySetValue(query, kSecValueData, secret);
-	CFRelease(secret);
+	CFDictionarySetValue(query, kSecAttrAccessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly);
+	CFDictionarySetValue(query, kSecAttrSynchronizable, kCFBooleanFalse);
 
 	CFStringRef label = enpasscli_cf_string("enpass-cli biometric unlock key");
 	if (label != NULL) {
@@ -125,13 +126,24 @@ static OSStatus enpasscli_keychain_set(const char *serviceChars, const char *acc
 
 	OSStatus status = SecItemAdd((CFDictionaryRef)query, NULL);
 	if (status == errSecDuplicateItem) {
-		OSStatus deleteStatus = enpasscli_keychain_delete_refs(service, account);
-		if (deleteStatus == errSecSuccess || deleteStatus == errSecItemNotFound) {
-			status = SecItemAdd((CFDictionaryRef)query, NULL);
+		CFMutableDictionaryRef updateQuery = enpasscli_keychain_query(service, account);
+		CFMutableDictionaryRef attrsToUpdate = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+		if (updateQuery != NULL && attrsToUpdate != NULL) {
+			CFDictionarySetValue(attrsToUpdate, kSecValueData, secret);
+			CFDictionarySetValue(attrsToUpdate, kSecAttrAccessible, kSecAttrAccessibleWhenUnlockedThisDeviceOnly);
+			CFDictionarySetValue(attrsToUpdate, kSecAttrSynchronizable, kCFBooleanFalse);
+			status = SecItemUpdate((CFDictionaryRef)updateQuery, (CFDictionaryRef)attrsToUpdate);
 		} else {
-			status = deleteStatus;
+			status = errSecAllocate;
+		}
+		if (updateQuery != NULL) {
+			CFRelease(updateQuery);
+		}
+		if (attrsToUpdate != NULL) {
+			CFRelease(attrsToUpdate);
 		}
 	}
+	CFRelease(secret);
 
 	CFRelease(query);
 	CFRelease(service);
@@ -220,8 +232,8 @@ func (store *BiometricStore) Read() ([]byte, error) {
 	defer C.CFRelease(C.CFTypeRef(data))
 
 	length := C.enpasscli_cf_data_length(data)
-	if length <= 0 {
-		return nil, errors.New("empty biometric credentials")
+	if length <= 0 || length > 4096 {
+		return nil, errors.New("invalid biometric credentials length")
 	}
 	bytes := C.enpasscli_cf_data_bytes(data)
 	if bytes == nil {

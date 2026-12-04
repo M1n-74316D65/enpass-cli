@@ -1,17 +1,26 @@
 name: lint
 
-on: pull_request
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   golangci:
     name: Lint - Go
     runs-on: ubuntu-latest
     steps:
-    -
-      uses: actions/checkout@v2
-    -
-      name: golangci-lint
-      uses: reviewdog/action-golangci-lint@master
-      with:
-        github_token: ${{ secrets.github_token }}
-        golangci_lint_flags: "--config=.github/golangci.yml"
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: v2.1
+          args: --config=.github/golangci.yml

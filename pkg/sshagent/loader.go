@@ -1,6 +1,7 @@
 package sshagent
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -25,6 +26,15 @@ var pemPrivateKeyHeaders = []string{
 	"-----BEGIN DSA PRIVATE KEY-----",
 }
 
+var recognizedPrivateKeyBlockTypes = map[string]struct{}{
+	"OPENSSH PRIVATE KEY":   {},
+	"RSA PRIVATE KEY":       {},
+	"EC PRIVATE KEY":        {},
+	"PRIVATE KEY":           {},
+	"ENCRYPTED PRIVATE KEY": {},
+	"DSA PRIVATE KEY":       {},
+}
+
 // ContainsPrivateKeyPEM reports whether s contains a recognized SSH private key PEM header.
 func ContainsPrivateKeyPEM(s string) bool {
 	for _, h := range pemPrivateKeyHeaders {
@@ -35,47 +45,120 @@ func ContainsPrivateKeyPEM(s string) bool {
 	return false
 }
 
+func containsPrivateKeyPEMBytes(b []byte) bool {
+	for _, h := range pemPrivateKeyHeaders {
+		if bytes.Contains(b, []byte(h)) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractPrivateKeyPEM extracts the first PEM private key block from text.
 func ExtractPrivateKeyPEM(text string) []byte {
-	normalized := strings.ReplaceAll(text, "\r\n", "\n")
-	for _, header := range pemPrivateKeyHeaders {
-		idx := strings.Index(normalized, header)
-		if idx < 0 {
-			continue
+	normalized := []byte(strings.ReplaceAll(text, "\r\n", "\n"))
+	defer clear(normalized)
+	return extractPrivateKeyPEMBytes(normalized)
+}
+
+func extractPrivateKeyPEMBytes(raw []byte) []byte {
+	normalized := bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
+	defer clear(normalized)
+
+	rest := normalized
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
 		}
-		rest := []byte(normalized[idx:])
-		block, _ := pem.Decode(rest)
-		if block != nil {
-			return pem.EncodeToMemory(block)
+		if _, ok := recognizedPrivateKeyBlockTypes[block.Type]; ok {
+			out := pem.EncodeToMemory(block)
+			clear(block.Bytes)
+			return out
 		}
+		clear(block.Bytes)
 	}
 	return nil
 }
 
-// ParsePrivateKey parses a PEM-encoded SSH private key (optionally using passphrase),
-// returning an ssh.Signer. Callers should zero pemBytes and passphrase after use.
-func ParsePrivateKey(pemBytes, passphrase []byte) (ssh.Signer, error) {
+func zeroPrivateKey(raw any) {
+	switch k := raw.(type) {
+	case ed25519.PrivateKey:
+		clear(k)
+	case *ed25519.PrivateKey:
+		if k != nil {
+			clear(*k)
+		}
+	case *ecdsa.PrivateKey:
+		if k != nil && k.D != nil {
+			clear(k.D.Bits())
+		}
+	case *rsa.PrivateKey:
+		if k == nil {
+			return
+		}
+		if k.D != nil {
+			clear(k.D.Bits())
+		}
+		for _, p := range k.Primes {
+			if p != nil {
+				clear(p.Bits())
+			}
+		}
+		if k.Precomputed.Dp != nil {
+			clear(k.Precomputed.Dp.Bits())
+		}
+		if k.Precomputed.Dq != nil {
+			clear(k.Precomputed.Dq.Bits())
+		}
+		if k.Precomputed.Qinv != nil {
+			clear(k.Precomputed.Qinv.Bits())
+		}
+		for _, crt := range k.Precomputed.CRTValues {
+			if crt.Exp != nil {
+				clear(crt.Exp.Bits())
+			}
+			if crt.Coeff != nil {
+				clear(crt.Coeff.Bits())
+			}
+			if crt.R != nil {
+				clear(crt.R.Bits())
+			}
+		}
+	}
+}
+
+func parsePrivateKeyWithZero(pemBytes, passphrase []byte) (ssh.Signer, func(), error) {
 	rawKey, err := ssh.ParseRawPrivateKey(pemBytes)
 	if err != nil {
 		var missingErr *ssh.PassphraseMissingError
 		if errors.As(err, &missingErr) {
 			if len(passphrase) == 0 {
-				return nil, err
+				return nil, nil, err
 			}
 			rawKey, err = ssh.ParseRawPrivateKeyWithPassphrase(pemBytes, passphrase)
 			if err != nil {
-				return nil, fmt.Errorf("could not decrypt private key with passphrase: %w", err)
+				return nil, nil, fmt.Errorf("could not decrypt private key with passphrase: %w", err)
 			}
 		} else {
-			return nil, fmt.Errorf("could not parse private key: %w", err)
+			return nil, nil, fmt.Errorf("could not parse private key: %w", err)
 		}
 	}
 
 	signer, err := ssh.NewSignerFromKey(rawKey)
 	if err != nil {
-		return nil, fmt.Errorf("could not create ssh signer: %w", err)
+		zeroPrivateKey(rawKey)
+		return nil, nil, fmt.Errorf("could not create ssh signer: %w", err)
 	}
-	return signer, nil
+	return signer, func() { zeroPrivateKey(rawKey) }, nil
+}
+
+// ParsePrivateKey parses a PEM-encoded SSH private key (optionally using passphrase),
+// returning an ssh.Signer. Callers should zero pemBytes and passphrase after use.
+func ParsePrivateKey(pemBytes, passphrase []byte) (ssh.Signer, error) {
+	signer, _, err := parsePrivateKeyWithZero(pemBytes, passphrase)
+	return signer, err
 }
 
 // GenerateSSHKey generates a new SSH keypair in memory and returns the OpenSSH
@@ -110,11 +193,14 @@ func GenerateSSHKey(algo, comment string) (privatePEM, publicKey, fingerprint st
 	default:
 		return "", "", "", fmt.Errorf("unsupported algorithm %q (expected ed25519, ecdsa, rsa4096, or rsa2048)", algo)
 	}
+	defer zeroPrivateKey(rawKey)
 
 	pemBlock, err := ssh.MarshalPrivateKey(rawKey, comment)
 	if err != nil {
 		return "", "", "", fmt.Errorf("could not marshal private key: %w", err)
 	}
+	defer clear(pemBlock.Bytes)
+
 	pemBytes := pem.EncodeToMemory(pemBlock)
 	defer clear(pemBytes)
 
@@ -143,7 +229,7 @@ type itemGroup struct {
 // LoadKeysFromVault scans an open Enpass vault and returns all valid SSH private keys
 // matching opts, sorted deterministically by CreatedAt ASC and deduplicated by fingerprint.
 func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, error) {
-	cards, err := vault.GetAllFields("", nil)
+	cards, err := vault.GetAllItemsWithFields()
 	if err != nil {
 		return nil, fmt.Errorf("could not read vault fields: %w", err)
 	}
@@ -183,7 +269,9 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 			groups[c.UUID] = g
 			order = append(order, c.UUID)
 		}
-		g.fields = append(g.fields, c)
+		if c.Label != "" || c.Type != "" || c.RawValue != "" {
+			g.fields = append(g.fields, c)
+		}
 	}
 
 	loaded := make([]LoadedKey, 0)
@@ -196,7 +284,7 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 			continue
 		}
 
-		signer, ok := extractSignerFromItem(vault, g, attByItem[id])
+		signer, zeroFn, ok := extractSignerFromItem(vault, g, attByItem[id])
 		if !ok {
 			continue
 		}
@@ -204,6 +292,9 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 		pub := signer.PublicKey()
 		fp := ssh.FingerprintSHA256(pub)
 		if _, dup := seen[fp]; dup {
+			if zeroFn != nil {
+				zeroFn()
+			}
 			continue
 		}
 		seen[fp] = struct{}{}
@@ -230,6 +321,7 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 			},
 			Signer:    signer,
 			Bookmarks: extractBookmarksFromItem(g),
+			zeroFunc:  zeroFn,
 		})
 	}
 
@@ -288,7 +380,7 @@ func matchesLoadOptions(g *itemGroup, tags []string, opts LoadOptions) bool {
 	return true
 }
 
-func extractSignerFromItem(vault *enpass.Vault, g *itemGroup, attachments []enpass.Attachment) (ssh.Signer, bool) {
+func extractSignerFromItem(vault *enpass.Vault, g *itemGroup, attachments []enpass.Attachment) (ssh.Signer, func(), bool) {
 	type candidate struct {
 		priority int
 		pemBytes []byte
@@ -333,8 +425,8 @@ func extractSignerFromItem(vault *enpass.Vault, g *itemGroup, attachments []enpa
 		if err != nil || len(raw) == 0 {
 			continue
 		}
-		if ContainsPrivateKeyPEM(string(raw)) {
-			if pemBytes := ExtractPrivateKeyPEM(string(raw)); len(pemBytes) > 0 {
+		if containsPrivateKeyPEMBytes(raw) {
+			if pemBytes := extractPrivateKeyPEMBytes(raw); len(pemBytes) > 0 {
 				candidates = append(candidates, candidate{priority: 3, pemBytes: pemBytes})
 			}
 		}
@@ -351,7 +443,7 @@ func extractSignerFromItem(vault *enpass.Vault, g *itemGroup, attachments []enpa
 	}()
 
 	if len(candidates) == 0 {
-		return nil, false
+		return nil, nil, false
 	}
 
 	sort.SliceStable(candidates, func(i, j int) bool {
@@ -360,17 +452,17 @@ func extractSignerFromItem(vault *enpass.Vault, g *itemGroup, attachments []enpa
 
 	for _, c := range candidates {
 		// Try unencrypted first.
-		if signer, err := ParsePrivateKey(c.pemBytes, nil); err == nil {
-			return signer, true
+		if signer, zeroFn, err := parsePrivateKeyWithZero(c.pemBytes, nil); err == nil {
+			return signer, zeroFn, true
 		}
 		// Try item passphrases.
 		for _, pass := range passphrases {
-			if signer, err := ParsePrivateKey(c.pemBytes, pass); err == nil {
-				return signer, true
+			if signer, zeroFn, err := parsePrivateKeyWithZero(c.pemBytes, pass); err == nil {
+				return signer, zeroFn, true
 			}
 		}
 	}
-	return nil, false
+	return nil, nil, false
 }
 
 func extractBookmarksFromItem(g *itemGroup) []SSHBookmark {
@@ -405,7 +497,9 @@ func extractBookmarksFromItem(g *itemGroup) []SSHBookmark {
 		}
 		switch strings.ToLower(strings.TrimSpace(f.Label)) {
 		case "host", "ssh host", "hosts":
-			for _, tok := range strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
+			for _, tok := range strings.FieldsFunc(val, func(r rune) bool {
+				return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+			}) {
 				if tok != "" {
 					aliases = append(aliases, tok)
 				}
@@ -416,7 +510,7 @@ func extractBookmarksFromItem(g *itemGroup) []SSHBookmark {
 			user = val
 		case "port", "ssh port":
 			var p int
-			if _, err := fmt.Sscanf(val, "%d", &p); err == nil && p > 0 {
+			if _, err := fmt.Sscanf(val, "%d", &p); err == nil && p >= 1 && p <= 65535 {
 				port = p
 			}
 		}

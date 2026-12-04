@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,6 +105,16 @@ func Load(explicitPath string) (*Config, string, error) {
 		return cfg, p, err
 	}
 
+	if envCfg := strings.TrimSpace(os.Getenv("ENPASS_CONFIG")); envCfg != "" {
+		p := ExpandPath(envCfg)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, p, fmt.Errorf("could not read ENPASS_CONFIG %q: %w", p, err)
+		}
+		cfg, err := Parse(data)
+		return cfg, p, err
+	}
+
 	for _, candidate := range []string{DefaultConfigPath(), LegacyAgentConfigPath()} {
 		if candidate == "" {
 			continue
@@ -112,6 +123,9 @@ func Load(explicitPath string) (*Config, string, error) {
 		if err == nil {
 			cfg, perr := Parse(data)
 			return cfg, candidate, perr
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, candidate, fmt.Errorf("could not read config %q: %w", candidate, err)
 		}
 	}
 
@@ -206,8 +220,11 @@ func (c *Config) ClipboardClearDuration() (time.Duration, error) {
 		return 0, nil
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid clipboard_clear duration %q: %w", c.ClipboardClear, err)
+	if err != nil || d < 0 {
+		if err != nil {
+			return 0, fmt.Errorf("invalid clipboard_clear duration %q: %w", c.ClipboardClear, err)
+		}
+		return 0, fmt.Errorf("invalid clipboard_clear duration %q: must be non-negative", c.ClipboardClear)
 	}
 	return d, nil
 }

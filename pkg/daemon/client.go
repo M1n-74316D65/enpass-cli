@@ -4,10 +4,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"time"
 )
+
+const maxClientResponseBytes = 64 * 1024
 
 // Client talks to a running enpass-cli session daemon.
 type Client struct {
@@ -22,19 +26,32 @@ func NewClient(socketPath string) *Client {
 	return &Client{SocketPath: socketPath}
 }
 
+func normalizeClientVaultPath(vaultPath string) string {
+	if vaultPath == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(vaultPath); err == nil {
+		return filepath.Clean(abs)
+	}
+	return vaultPath
+}
+
 func (c *Client) call(req Request) (Response, error) {
 	conn, err := dialSession(c.SocketPath)
 	if err != nil {
 		return Response{}, err
 	}
 	defer conn.Close()
+	if !verifySessionServer(conn) {
+		return Response{}, errors.New("session daemon peer verification failed")
+	}
 	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return Response{}, err
 	}
 	var resp Response
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, maxClientResponseBytes)).Decode(&resp); err != nil {
 		return Response{}, err
 	}
 	return resp, nil
@@ -48,7 +65,7 @@ func (c *Client) Ping() bool {
 
 // GetDBKey retrieves a cached DBKey for vaultPath if the daemon is running and unlocked.
 func (c *Client) GetDBKey(vaultPath string) ([]byte, bool) {
-	resp, err := c.call(Request{Action: "get", VaultPath: vaultPath})
+	resp, err := c.call(Request{Action: "get", VaultPath: normalizeClientVaultPath(vaultPath)})
 	if err != nil || !resp.OK || resp.DBKeyHex == "" {
 		return nil, false
 	}
@@ -61,11 +78,18 @@ func (c *Client) GetDBKey(vaultPath string) ([]byte, bool) {
 
 // PutDBKey stores dbKey for vaultPath with the given TTL (0 = until locked).
 func (c *Client) PutDBKey(vaultPath string, dbKey []byte, ttl time.Duration) error {
+	if ttl < 0 {
+		return errors.New("ttl must be non-negative")
+	}
+	ttlSec := int64(ttl.Seconds())
+	if ttl > 0 && ttlSec == 0 {
+		ttlSec = 1
+	}
 	resp, err := c.call(Request{
 		Action:    "put",
-		VaultPath: vaultPath,
+		VaultPath: normalizeClientVaultPath(vaultPath),
 		DBKeyHex:  hex.EncodeToString(dbKey),
-		TTLSec:    int64(ttl.Seconds()),
+		TTLSec:    ttlSec,
 	})
 	if err != nil {
 		return err
@@ -78,7 +102,7 @@ func (c *Client) PutDBKey(vaultPath string, dbKey []byte, ttl time.Duration) err
 
 // Lock wipes one vault (or all vaults if vaultPath == "") from the session daemon.
 func (c *Client) Lock(vaultPath string) error {
-	resp, err := c.call(Request{Action: "lock", VaultPath: vaultPath})
+	resp, err := c.call(Request{Action: "lock", VaultPath: normalizeClientVaultPath(vaultPath)})
 	if err != nil {
 		return err
 	}
@@ -123,6 +147,7 @@ func (c *Client) EnsureRunning() error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	_ = cmd.Process.Release()
 	for i := 0; i < 40; i++ {
 		if c.Ping() {
 			return nil

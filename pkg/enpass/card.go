@@ -109,7 +109,7 @@ func (c *Card) Decrypt() (string, error) {
 
 	// If you deleted an item from Enpass, it stays in the database, but the
 	// entries are cleared. The key blob must hold a 32-byte AES key + 12-byte GCM nonce.
-	if len(c.itemKey) < 44 {
+	if len(c.itemKey) != 44 {
 		return "", errors.New("this item has been deleted or has an invalid key")
 	}
 

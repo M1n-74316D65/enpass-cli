@@ -21,8 +21,18 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 	vaultFlag := fs.String("vault", *args.vaultPath, "Vault directory path (skips auto-discovery prompt if provided).")
 	unlockFlag := fs.String("unlock", "", "Default unlock mode: biometric, keyring, pin, or prompt.")
 	clearFlag := fs.String("clear", "45s", "Clipboard auto-clear duration (e.g. 45s, 0 to disable).")
-	if err := fs.Parse(args.filters); err != nil {
+	forceFlag := fs.Bool("f", false, "Overwrite existing config.toml without prompting.")
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse init flags")
+	}
+
+	destPath := config.ExpandPath(*outPath)
+	if !*forceFlag {
+		if _, statErr := os.Stat(destPath); statErr == nil {
+			if *args.nonInteractive || !confirm(logger, args, fmt.Sprintf("Overwrite existing %s?", destPath)) {
+				logger.Fatal("config file already exists (pass -f or confirm to overwrite)")
+			}
+		}
 	}
 
 	reader := bufio.NewReader(os.Stdin)
@@ -58,10 +68,14 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 			name = filepath.Base(p)
 		}
 		defaultVaultName = name
+		kfPath := *args.keyFilePath
+		if kfPath == "" && v.VaultInfo().HasKeyfile == 1 {
+			kfPath = config.ExpandPath(askLine("Keyfile path for "+name, ""))
+		}
 		vaults = append(vaults, config.VaultConfig{
 			Name:    name,
 			Path:    p,
-			Keyfile: *args.keyFilePath,
+			Keyfile: kfPath,
 		})
 	} else if len(discovered) > 0 {
 		fmt.Printf("Discovered %d Enpass vault(s):\n", len(discovered))
@@ -71,9 +85,14 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 				kf = " [keyfile]"
 			}
 			fmt.Printf("  [%d] %s (%d items)%s — %s\n", i+1, dv.Name, dv.ItemsCount, kf, dv.Path)
+			kfPath := ""
+			if dv.HasKeyfile {
+				kfPath = config.ExpandPath(askLine("Keyfile path for "+dv.Name+" (optional)", ""))
+			}
 			vaults = append(vaults, config.VaultConfig{
-				Name: dv.Name,
-				Path: dv.Path,
+				Name:    dv.Name,
+				Path:    dv.Path,
+				Keyfile: kfPath,
 			})
 		}
 		choiceStr := askLine(fmt.Sprintf("Default vault [1-%d]", len(discovered)), "1")
@@ -97,7 +116,11 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 			name = filepath.Base(p)
 		}
 		defaultVaultName = name
-		vaults = append(vaults, config.VaultConfig{Name: name, Path: p})
+		kfPath := ""
+		if v.VaultInfo().HasKeyfile == 1 {
+			kfPath = config.ExpandPath(askLine("Keyfile path for "+name, ""))
+		}
+		vaults = append(vaults, config.VaultConfig{Name: name, Path: p, Keyfile: kfPath})
 	}
 
 	defaultUnlock := *unlockFlag
@@ -111,6 +134,12 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 			defaultUnlock = "prompt"
 		}
 		defaultUnlock = askLine("Default unlock mode (biometric/keyring/pin/prompt)", defaultUnlock)
+	}
+	defaultUnlock = strings.ToLower(strings.TrimSpace(defaultUnlock))
+	switch defaultUnlock {
+	case "biometric", "keyring", "pin", "prompt":
+	default:
+		logger.Fatalf("invalid unlock mode %q (expected biometric, keyring, pin, or prompt)", defaultUnlock)
 	}
 	for i := range vaults {
 		vaults[i].Unlock = defaultUnlock
@@ -132,12 +161,15 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 			CachePublicKeys: &cachePub,
 		},
 	}
+	if _, err := cfg.ClipboardClearDuration(); err != nil {
+		logger.WithError(err).Fatal("invalid clipboard auto-clear duration")
+	}
 
-	if err := config.Save(*outPath, cfg); err != nil {
+	if err := config.Save(destPath, cfg); err != nil {
 		logger.WithError(err).Fatal("could not save config.toml")
 	}
 
-	fmt.Printf("Saved configuration to %s\n", *outPath)
+	fmt.Printf("Saved configuration to %s\n", destPath)
 	fmt.Println("Next steps:")
 	fmt.Println("  enpass-cli list                     # zero-flag vault listing")
 	fmt.Println("  enpass-cli ui                       # interactive 2-pane TUI")

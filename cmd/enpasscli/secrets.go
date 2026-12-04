@@ -54,7 +54,7 @@ func makeSecretResolver(logger *logrus.Logger, args *Args) *secretref.Resolver {
 func runReadCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdRead, flag.ExitOnError)
 	noNewline := fs.Bool("no-newline", false, "Do not print a trailing newline.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse read flags")
 	}
 	if fs.NArg() != 1 {
@@ -73,12 +73,49 @@ func runReadCommand(logger *logrus.Logger, args *Args) {
 	}
 }
 
+func writeFileAtomic(dest string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return fmt.Errorf("could not create output directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dest), ".enpass-tmp-*")
+	if err != nil {
+		return fmt.Errorf("could not create temporary file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("could not write file: %w", err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("could not set file permissions: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("could not sync file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("could not close file: %w", err)
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return fmt.Errorf("could not finalize file: %w", err)
+	}
+	cleanup = false
+	return nil
+}
+
 func runInjectCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdInject, flag.ExitOnError)
 	inFile := fs.String("i", "", "Input template file (defaults to stdin).")
 	outFile := fs.String("o", "", "Output file path (defaults to stdout).")
 	overwrite := fs.Bool("f", false, "Overwrite output file if it already exists.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse inject flags")
 	}
 
@@ -112,31 +149,8 @@ func runInjectCommand(logger *logrus.Logger, args *Args) {
 			logger.Fatalf("output file %q already exists (pass -f to overwrite)", dest)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		logger.WithError(err).Fatal("could not create output directory")
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(dest), ".enpass-inject.*")
-	if err != nil {
-		logger.WithError(err).Fatal("could not create temporary output file")
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.WriteString(rendered); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		logger.WithError(err).Fatal("could not write output")
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		logger.WithError(err).Fatal("could not set output permissions")
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		logger.WithError(err).Fatal("could not close output")
-	}
-	if err := os.Rename(tmpName, dest); err != nil {
-		_ = os.Remove(tmpName)
-		logger.WithError(err).Fatal("could not finalize output file")
+	if err := writeFileAtomic(dest, []byte(rendered), 0o600); err != nil {
+		logger.WithError(err).Fatal("could not write injected output")
 	}
 }
 
@@ -167,10 +181,15 @@ func runRunCommand(logger *logrus.Logger, args *Args) {
 		envMap[k] = v
 	}
 
-	// Start with current process environment.
+	// Start with current process environment, stripping vault unlock credentials
+	// so MASTERPW / ENP_PIN / ENP_PIN_PEPPER do not leak unmasked to child processes.
 	for _, kv := range os.Environ() {
 		if eq := strings.IndexByte(kv, '='); eq > 0 {
-			setEnv(kv[:eq], kv[eq+1:])
+			k := kv[:eq]
+			if k == "MASTERPW" || k == "ENP_PIN" || k == "ENP_PIN_PEPPER" {
+				continue
+			}
+			setEnv(k, kv[eq+1:])
 		}
 	}
 
@@ -207,12 +226,15 @@ func runRunCommand(logger *logrus.Logger, args *Args) {
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Env = finalEnv
 	cmd.Stdin = os.Stdin
+	var stdoutMasker, stderrMasker *secretref.MaskingWriter
 	if *noMasking || len(resolvedSecrets) == 0 {
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 	} else {
-		cmd.Stdout = secretref.NewMaskingWriter(os.Stdout, resolvedSecrets)
-		cmd.Stderr = secretref.NewMaskingWriter(os.Stderr, resolvedSecrets)
+		stdoutMasker = secretref.NewMaskingWriter(os.Stdout, resolvedSecrets)
+		stderrMasker = secretref.NewMaskingWriter(os.Stderr, resolvedSecrets)
+		cmd.Stdout = stdoutMasker
+		cmd.Stderr = stderrMasker
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -223,19 +245,46 @@ func runRunCommand(logger *logrus.Logger, args *Args) {
 		logger.WithError(err).Fatalf("could not start command %q", cmdArgs[0])
 	}
 
+	done := make(chan struct{})
 	go func() {
-		for sig := range sigCh {
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(sig)
+		for {
+			select {
+			case <-done:
+				return
+			case sig := <-sigCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
 			}
 		}
 	}()
 
-	if err := cmd.Wait(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			os.Exit(exitErr.ExitCode())
-		}
-		logger.WithError(err).Fatal("command failed")
+	waitErr := cmd.Wait()
+	close(done)
+
+	if stdoutMasker != nil {
+		_ = stdoutMasker.Flush()
 	}
+	if stderrMasker != nil {
+		_ = stderrMasker.Flush()
+	}
+
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			os.Exit(exitExitCode(exitErr))
+		}
+		logger.WithError(waitErr).Fatal("command failed")
+	}
+}
+
+func exitExitCode(exitErr *exec.ExitError) int {
+	code := exitErr.ExitCode()
+	if code >= 0 {
+		return code
+	}
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+	return 1
 }

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -279,6 +280,7 @@ func ParseEnvFile(path string) ([]EnvEntry, error) {
 
 	var entries []EnvEntry
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
@@ -286,8 +288,9 @@ func ParseEnvFile(path string) ([]EnvEntry, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ")
-		line = strings.TrimSpace(line)
+		if len(line) > 6 && strings.HasPrefix(line, "export") && (line[6] == ' ' || line[6] == '\t') {
+			line = strings.TrimSpace(line[6:])
+		}
 		eq := strings.IndexByte(line, '=')
 		if eq < 1 {
 			return nil, fmt.Errorf("%s:%d: invalid env assignment", path, lineNo)
@@ -295,7 +298,9 @@ func ParseEnvFile(path string) ([]EnvEntry, error) {
 		key := strings.TrimSpace(line[:eq])
 		val := strings.TrimSpace(line[eq+1:])
 		if len(val) >= 2 {
-			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
+			if val[0] == '"' && val[len(val)-1] == '"' {
+				val = unescapeDoubleQuotedEnv(val[1 : len(val)-1])
+			} else if val[0] == '\'' && val[len(val)-1] == '\'' {
 				val = val[1 : len(val)-1]
 			}
 		}
@@ -307,11 +312,46 @@ func ParseEnvFile(path string) ([]EnvEntry, error) {
 	return entries, nil
 }
 
+func unescapeDoubleQuotedEnv(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case 'n':
+				b.WriteByte('\n')
+				i++
+				continue
+			case 'r':
+				b.WriteByte('\r')
+				i++
+				continue
+			case 't':
+				b.WriteByte('\t')
+				i++
+				continue
+			case '"', '\\':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // MaskingWriter wraps an io.Writer and replaces any occurrence of known secret
-// values (length >= 4) with "<concealed by enpass-cli>".
+// values (length >= 4) with "<concealed by enpass-cli>", safely across chunk
+// boundaries and overlapping/substring secrets. Callers must call Flush() after
+// writing completes.
 type MaskingWriter struct {
 	dst     io.Writer
 	secrets [][]byte
+	pending []byte
 	mu      sync.Mutex
 }
 
@@ -319,12 +359,21 @@ const maskedPlaceholder = "<concealed by enpass-cli>"
 
 // NewMaskingWriter constructs a MaskingWriter redacting all non-trivial secrets.
 func NewMaskingWriter(dst io.Writer, secrets []string) *MaskingWriter {
+	seen := make(map[string]struct{}, len(secrets))
 	filtered := make([][]byte, 0, len(secrets))
 	for _, s := range secrets {
-		if len(s) >= 4 {
-			filtered = append(filtered, []byte(s))
+		if len(s) < 4 {
+			continue
 		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		filtered = append(filtered, []byte(s))
 	}
+	sort.Slice(filtered, func(i, j int) bool {
+		return len(filtered[i]) > len(filtered[j])
+	})
 	return &MaskingWriter{dst: dst, secrets: filtered}
 }
 
@@ -335,12 +384,89 @@ func (m *MaskingWriter) Write(p []byte) (int, error) {
 	if len(m.secrets) == 0 {
 		return m.dst.Write(p)
 	}
-	out := append([]byte(nil), p...)
-	for _, s := range m.secrets {
-		out = bytes.ReplaceAll(out, s, []byte(maskedPlaceholder))
+
+	buf := make([]byte, len(m.pending)+len(p))
+	copy(buf, m.pending)
+	copy(buf[len(m.pending):], p)
+
+	var out []byte
+	i := 0
+	for i < len(buf) {
+		rem := buf[i:]
+		matchedLen := 0
+		needMore := false
+
+		for _, s := range m.secrets {
+			if len(rem) >= len(s) {
+				if bytes.HasPrefix(rem, s) {
+					matchedLen = len(s)
+					break
+				}
+			} else if bytes.HasPrefix(s, rem) {
+				needMore = true
+			}
+		}
+
+		if needMore {
+			break
+		}
+		if matchedLen > 0 {
+			out = append(out, maskedPlaceholder...)
+			i += matchedLen
+			continue
+		}
+		out = append(out, buf[i])
+		i++
 	}
-	if _, err := m.dst.Write(out); err != nil {
-		return 0, err
+
+	if i < len(buf) {
+		m.pending = append(m.pending[:0], buf[i:]...)
+	} else {
+		m.pending = m.pending[:0]
+	}
+
+	if len(out) > 0 {
+		if _, err := m.dst.Write(out); err != nil {
+			return 0, err
+		}
 	}
 	return len(p), nil
+}
+
+// Flush processes and writes any buffered trailing bytes that were held back
+// for chunk-boundary secret matching.
+func (m *MaskingWriter) Flush() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if len(m.pending) == 0 {
+		return nil
+	}
+	buf := m.pending
+	m.pending = nil
+
+	var out []byte
+	i := 0
+	for i < len(buf) {
+		rem := buf[i:]
+		matchedLen := 0
+		for _, s := range m.secrets {
+			if len(rem) >= len(s) && bytes.HasPrefix(rem, s) {
+				matchedLen = len(s)
+				break
+			}
+		}
+		if matchedLen > 0 {
+			out = append(out, maskedPlaceholder...)
+			i += matchedLen
+			continue
+		}
+		out = append(out, buf[i])
+		i++
+	}
+	if len(out) > 0 {
+		_, err := m.dst.Write(out)
+		return err
+	}
+	return nil
 }

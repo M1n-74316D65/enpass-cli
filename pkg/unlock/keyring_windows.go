@@ -14,17 +14,35 @@ import (
 const (
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2
+	maxWinCredBlobSize      = 2560
 )
 
 var (
-	modAdvapi32    = windows.NewLazySystemDLL("advapi32.dll")
-	procCredReadW  = modAdvapi32.NewProc("CredReadW")
-	procCredWriteW = modAdvapi32.NewProc("CredWriteW")
-	procCredDelete = modAdvapi32.NewProc("CredDeleteW")
-	procCredFree   = modAdvapi32.NewProc("CredFree")
+	modAdvapi32       = windows.NewLazySystemDLL("advapi32.dll")
+	modKernel32       = windows.NewLazySystemDLL("kernel32.dll")
+	procCredReadW     = modAdvapi32.NewProc("CredReadW")
+	procCredWriteW    = modAdvapi32.NewProc("CredWriteW")
+	procCredDelete    = modAdvapi32.NewProc("CredDeleteW")
+	procCredFree      = modAdvapi32.NewProc("CredFree")
+	procRtlMoveMemory = modKernel32.NewProc("RtlMoveMemory")
 )
 
-type winCredential struct {
+type winCredentialRaw struct {
+	Flags              uint32
+	Type               uint32
+	TargetName         uintptr
+	Comment            uintptr
+	LastWritten        windows.Filetime
+	CredentialBlobSize uint32
+	CredentialBlob     uintptr
+	Persist            uint32
+	AttributeCount     uint32
+	Attributes         uintptr
+	TargetAlias        uintptr
+	UserName           uintptr
+}
+
+type winCredentialWrite struct {
 	Flags              uint32
 	Type               uint32
 	TargetName         *uint16
@@ -37,13 +55,6 @@ type winCredential struct {
 	Attributes         uintptr
 	TargetAlias        *uint16
 	UserName           *uint16
-}
-
-// KeyringStore abstracts OS-native secret storage for derived Enpass DB keys.
-type KeyringStore interface {
-	Read() ([]byte, error)
-	Write([]byte) error
-	Clean() error
 }
 
 type windowsKeyringStore struct {
@@ -70,12 +81,12 @@ func (s *windowsKeyringStore) Read() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var cred *winCredential
+	var credPtr uintptr
 	r1, _, callErr := procCredReadW.Call(
 		uintptr(unsafe.Pointer(target)),
 		credTypeGeneric,
 		0,
-		uintptr(unsafe.Pointer(&cred)),
+		uintptr(unsafe.Pointer(&credPtr)),
 	)
 	if r1 == 0 {
 		if errors.Is(callErr, windows.ERROR_NOT_FOUND) {
@@ -83,13 +94,24 @@ func (s *windowsKeyringStore) Read() ([]byte, error) {
 		}
 		return nil, fmt.Errorf("Windows Credential Manager read failed: %w", callErr)
 	}
-	defer procCredFree.Call(uintptr(unsafe.Pointer(cred)))
+	defer procCredFree.Call(credPtr)
 
-	if cred.CredentialBlobSize == 0 || cred.CredentialBlob == nil {
+	var raw winCredentialRaw
+	_, _, _ = procRtlMoveMemory.Call(
+		uintptr(unsafe.Pointer(&raw)),
+		credPtr,
+		unsafe.Sizeof(raw),
+	)
+
+	if raw.CredentialBlobSize == 0 || raw.CredentialBlob == 0 || raw.CredentialBlobSize > maxWinCredBlobSize {
 		return nil, nil
 	}
-	out := make([]byte, cred.CredentialBlobSize)
-	copy(out, unsafe.Slice(cred.CredentialBlob, cred.CredentialBlobSize))
+	out := make([]byte, raw.CredentialBlobSize)
+	_, _, _ = procRtlMoveMemory.Call(
+		uintptr(unsafe.Pointer(&out[0])),
+		raw.CredentialBlob,
+		uintptr(raw.CredentialBlobSize),
+	)
 	s.wasReadSuccessfully = len(out) > 0
 	return out, nil
 }
@@ -101,6 +123,9 @@ func (s *windowsKeyringStore) Write(dbKey []byte) error {
 	if len(dbKey) == 0 {
 		return errors.New("empty database key")
 	}
+	if len(dbKey) > maxWinCredBlobSize {
+		return fmt.Errorf("database key exceeds Windows credential limit (%d bytes)", maxWinCredBlobSize)
+	}
 	target, err := windows.UTF16PtrFromString(s.targetName)
 	if err != nil {
 		return err
@@ -109,7 +134,7 @@ func (s *windowsKeyringStore) Write(dbKey []byte) error {
 	if err != nil {
 		return err
 	}
-	cred := winCredential{
+	cred := winCredentialWrite{
 		Type:               credTypeGeneric,
 		TargetName:         target,
 		CredentialBlobSize: uint32(len(dbKey)),
@@ -130,6 +155,9 @@ func (s *windowsKeyringStore) Clean() error {
 	if err != nil {
 		return err
 	}
-	_, _, _ = procCredDelete.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0)
+	r1, _, callErr := procCredDelete.Call(uintptr(unsafe.Pointer(target)), credTypeGeneric, 0)
+	if r1 == 0 && !errors.Is(callErr, windows.ERROR_NOT_FOUND) {
+		return fmt.Errorf("Windows Credential Manager delete failed: %w", callErr)
+	}
 	return nil
 }

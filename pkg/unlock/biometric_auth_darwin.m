@@ -1,5 +1,5 @@
-//go:build darwin
-// +build darwin
+//go:build darwin && cgo
+// +build darwin,cgo
 
 #import <Foundation/Foundation.h>
 #import <LocalAuthentication/LocalAuthentication.h>
@@ -22,7 +22,10 @@ int enpasscli_authenticate_biometric(const char *reasonChars, int allowPasscodeF
 
 		NSString *reason = @"Unlock Enpass vault with Touch ID";
 		if (reasonChars != NULL && reasonChars[0] != '\0') {
-			reason = [NSString stringWithUTF8String:reasonChars];
+			NSString *parsed = [NSString stringWithUTF8String:reasonChars];
+			if (parsed != nil) {
+				reason = parsed;
+			}
 		}
 
 		LAContext *context = [[LAContext alloc] init];

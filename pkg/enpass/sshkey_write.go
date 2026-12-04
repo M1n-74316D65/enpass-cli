@@ -36,6 +36,9 @@ func (v *Vault) CreateSSHKeyEntry(entry *SSHKeyEntryData) (string, error) {
 	if v.db == nil {
 		return "", errors.New("vault is not initialized")
 	}
+	if entry == nil {
+		return "", errors.New("ssh key entry data is required")
+	}
 	if strings.TrimSpace(entry.Title) == "" {
 		return "", errors.New("title is required")
 	}
@@ -50,6 +53,7 @@ func (v *Vault) CreateSSHKeyEntry(entry *SSHKeyEntryData) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(itemKey)
 
 	encryptedPrivateKey, err := EncryptValueWithKey(entry.PrivateKeyPEM, entryUUID, itemKey)
 	if err != nil {

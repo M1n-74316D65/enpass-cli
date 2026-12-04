@@ -6,11 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	maxServerRequestBytes = 64 * 1024
+	maxDBKeyRawBytes      = 256
+	maxSessionEntries     = 128
+	maxTTLSeconds         = 365 * 24 * 3600
+	maxConcurrentConns    = 32
 )
 
 type storedKey struct {
@@ -25,13 +34,22 @@ type Server struct {
 	mu      sync.Mutex
 	entries map[string]*storedKey
 	cancel  context.CancelFunc
+	now     func() time.Time
 }
 
 // NewServer creates a new session Server.
 func NewServer() *Server {
 	return &Server{
 		entries: make(map[string]*storedKey),
+		now:     time.Now,
 	}
+}
+
+func (s *Server) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func normalizeVaultKey(p string) string {
@@ -65,7 +83,7 @@ func (s *Server) LockAll() {
 
 func (s *Server) pruneExpiredLocked(now time.Time) {
 	for k, e := range s.entries {
-		if !e.expiresAt.IsZero() && now.After(e.expiresAt) {
+		if !e.expiresAt.IsZero() && !now.Before(e.expiresAt) {
 			s.wipeEntryLocked(k)
 		}
 	}
@@ -86,7 +104,10 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 	if err != nil {
 		return err
 	}
+
+	var wg sync.WaitGroup
 	defer func() {
+		wg.Wait()
 		cleanup()
 		s.LockAll()
 	}()
@@ -97,20 +118,25 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 	}()
 
 	// Periodic expiry sweeper so keys don't linger in RAM after TTL.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		t := time.NewTicker(15 * time.Second)
 		defer t.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-t.C:
+			case <-t.C:
 				s.mu.Lock()
-				s.pruneExpiredLocked(now)
+				s.pruneExpiredLocked(s.currentTime())
 				s.mu.Unlock()
 			}
 		}
 	}()
+
+	sem := make(chan struct{}, maxConcurrentConns)
+	backoff := 5 * time.Millisecond
 
 	for {
 		conn, err := ln.Accept()
@@ -118,9 +144,31 @@ func (s *Server) Serve(ctx context.Context, socketPath string) error {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
 			continue
 		}
-		go s.handleConn(conn)
+		backoff = 5 * time.Millisecond
+
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
+			return nil
+		}
+
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			s.handleConn(c)
+		}(conn)
 	}
 }
 
@@ -132,17 +180,25 @@ func (s *Server) handleConn(conn net.Conn) {
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
 	var req Request
-	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, maxServerRequestBytes)).Decode(&req); err != nil {
 		_ = json.NewEncoder(conn).Encode(Response{OK: false, Error: "invalid request"})
 		return
 	}
 
-	resp := s.dispatch(req)
+	resp, shouldStop := s.dispatch(req)
 	_ = json.NewEncoder(conn).Encode(resp)
+	if shouldStop {
+		s.mu.Lock()
+		cancel := s.cancel
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}
 }
 
-func (s *Server) dispatch(req Request) Response {
-	now := time.Now()
+func (s *Server) dispatch(req Request) (Response, bool) {
+	now := s.currentTime()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -152,11 +208,19 @@ func (s *Server) dispatch(req Request) Response {
 	case "put":
 		vk := normalizeVaultKey(req.VaultPath)
 		if vk == "" || req.DBKeyHex == "" {
-			return Response{OK: false, Error: "vault_path and db_key_hex are required"}
+			return Response{OK: false, Error: "vault_path and db_key_hex are required"}, false
+		}
+		if req.TTLSec < 0 || req.TTLSec > maxTTLSeconds {
+			return Response{OK: false, Error: "ttl_sec out of allowed range"}, false
 		}
 		raw, err := hex.DecodeString(req.DBKeyHex)
-		if err != nil || len(raw) == 0 {
-			return Response{OK: false, Error: "invalid db_key_hex"}
+		if err != nil || len(raw) == 0 || len(raw) > maxDBKeyRawBytes {
+			clear(raw)
+			return Response{OK: false, Error: "invalid db_key_hex"}, false
+		}
+		if _, exists := s.entries[vk]; !exists && len(s.entries) >= maxSessionEntries {
+			clear(raw)
+			return Response{OK: false, Error: "maximum cached vaults exceeded"}, false
 		}
 		s.wipeEntryLocked(vk)
 		var exp time.Time
@@ -168,15 +232,15 @@ func (s *Server) dispatch(req Request) Response {
 			unlockedAt: now,
 			expiresAt:  exp,
 		}
-		return Response{OK: true}
+		return Response{OK: true}, false
 
 	case "get":
 		vk := normalizeVaultKey(req.VaultPath)
 		e, ok := s.entries[vk]
 		if !ok {
-			return Response{OK: false, Error: "vault is locked"}
+			return Response{OK: false, Error: "vault is locked"}, false
 		}
-		return Response{OK: true, DBKeyHex: hex.EncodeToString(e.dbKey)}
+		return Response{OK: true, DBKeyHex: hex.EncodeToString(e.dbKey)}, false
 
 	case "lock":
 		if req.VaultPath != "" {
@@ -186,7 +250,7 @@ func (s *Server) dispatch(req Request) Response {
 				s.wipeEntryLocked(k)
 			}
 		}
-		return Response{OK: true}
+		return Response{OK: true}, false
 
 	case "status":
 		out := make([]VaultSessionStatus, 0, len(s.entries))
@@ -197,7 +261,7 @@ func (s *Server) dispatch(req Request) Response {
 				ExpiresAt:  e.expiresAt,
 			}
 			if !e.expiresAt.IsZero() {
-				rem := time.Until(e.expiresAt)
+				rem := e.expiresAt.Sub(now)
 				if rem < 0 {
 					rem = 0
 				}
@@ -205,18 +269,15 @@ func (s *Server) dispatch(req Request) Response {
 			}
 			out = append(out, st)
 		}
-		return Response{OK: true, Vaults: out}
+		return Response{OK: true, Vaults: out}, false
 
 	case "stop":
 		for k := range s.entries {
 			s.wipeEntryLocked(k)
 		}
-		if s.cancel != nil {
-			s.cancel()
-		}
-		return Response{OK: true}
+		return Response{OK: true}, true
 
 	default:
-		return Response{OK: false, Error: fmt.Sprintf("unknown action %q", req.Action)}
+		return Response{OK: false, Error: fmt.Sprintf("unknown action %q", req.Action)}, false
 	}
 }

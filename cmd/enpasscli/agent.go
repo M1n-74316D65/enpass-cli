@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hazcod/enpass-cli/pkg/config"
 	"github.com/hazcod/enpass-cli/pkg/daemon"
 	"github.com/hazcod/enpass-cli/pkg/enpass"
 	"github.com/hazcod/enpass-cli/pkg/sshagent"
@@ -42,7 +43,7 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 	autoLockFlag := fs.String("auto-lock", "", "Idle auto-lock duration (e.g. 4h, 30m, 0 to disable).")
 	approvalFlag := fs.String("approval", "", "Approval mode: per-app, per-request, once, or never.")
 	tagFlag := fs.String("tag", "", "Only serve SSH keys with this Enpass tag.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-agent flags")
 	}
 
@@ -149,9 +150,23 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 		} else if *args.pinEnable {
 			unlockMode = "pin"
 		}
+		vaultTarget := *args.vaultPath
+		vaultName := filepath.Base(vaultTarget)
+		if args.cfg != nil {
+			if vc, rerr := args.cfg.ResolveVault(vaultTarget); rerr == nil {
+				vaultTarget = vc.Path
+				vaultName = vc.Name
+			} else {
+				vaultTarget = config.ExpandPath(vaultTarget)
+				vaultName = filepath.Base(vaultTarget)
+			}
+		} else {
+			vaultTarget = config.ExpandPath(vaultTarget)
+			vaultName = filepath.Base(vaultTarget)
+		}
 		sources = append(sources, &vaultSource{
-			name:       filepath.Base(*args.vaultPath),
-			path:       *args.vaultPath,
+			name:       vaultName,
+			path:       vaultTarget,
 			keyfile:    *args.keyFilePath,
 			unlockMode: unlockMode,
 		})
@@ -230,6 +245,7 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 		logger.WithError(err).Fatal("could not unlock vault(s) for ssh-agent")
 	}
 
+	initialCount := len(initialKeys)
 	backend := sshagent.NewEnpassAgent(initialKeys, sshagent.AgentOptions{
 		ApprovalMode:    approvalMode,
 		ApprovalTTL:     approvalTTL,
@@ -237,21 +253,22 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 		CachePublicKeys: cachePub,
 		ReloadFunc:      reloadIfChanged,
 		UnlockFunc:      unlockAll,
+		OnListening: func() {
+			logger.WithFields(logrus.Fields{
+				"keys":      initialCount,
+				"socket":    socketPath,
+				"approval":  approvalMode,
+				"auto_lock": autoLock,
+			}).Info("enpass-cli ssh-agent listening")
+			if runtime.GOOS != "windows" {
+				fmt.Printf("export SSH_AUTH_SOCK=%q\n", socketPath)
+			}
+		},
 	})
 	backend.SetOnLock(wipeSourceKeys)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	logger.WithFields(logrus.Fields{
-		"keys":      backend.KeyCount(),
-		"socket":    socketPath,
-		"approval":  approvalMode,
-		"auto_lock": autoLock,
-	}).Info("enpass-cli ssh-agent listening")
-	if runtime.GOOS != "windows" {
-		fmt.Printf("export SSH_AUTH_SOCK=%q\n", socketPath)
-	}
 
 	if err := sshagent.ListenAndServe(ctx, backend, socketPath, logger); err != nil {
 		logger.WithError(err).Fatal("ssh-agent failed")
@@ -284,7 +301,11 @@ func openAndLoadVault(logger *logrus.Logger, args *Args, src *vaultSource, tags 
 				tmpArgs := *args
 				p := src.path
 				tmpArgs.vaultPath = &p
-				src.store = initializeBiometricStore(logger, &tmpArgs)
+				bs, berr := initializeBiometricStoreErr(logger, &tmpArgs)
+				if berr != nil {
+					return nil, berr
+				}
+				src.store = bs
 			case "keyring":
 				vp, _ := filepath.EvalSymlinks(src.path)
 				if vp == "" {
@@ -299,16 +320,30 @@ func openAndLoadVault(logger *logrus.Logger, args *Args, src *vaultSource, tags 
 				tmpArgs := *args
 				p := src.path
 				tmpArgs.vaultPath = &p
-				src.store = initializeStore(logger, &tmpArgs)
+				ss, serr := initializeStoreErr(logger, &tmpArgs)
+				if serr != nil {
+					return nil, serr
+				}
+				src.store = ss
 			}
 		}
 		tmpArgs := *args
 		kf := src.keyfile
 		tmpArgs.keyFilePath = &kf
-		src.credentials = assembleVaultCredentials(logger, &tmpArgs, src.store)
+		creds, cerr := assembleVaultCredentialsErr(logger, &tmpArgs, src.store)
+		if cerr != nil {
+			return nil, cerr
+		}
+		src.credentials = creds
 	}
 
 	if err := v.OpenReadOnly(src.credentials); err != nil {
+		if src.credentials != nil {
+			clear(src.credentials.DBKey)
+			src.credentials.DBKey = nil
+			src.credentials.Password = ""
+			src.credentials = nil
+		}
 		return nil, err
 	}
 	defer v.Close()
@@ -336,7 +371,7 @@ func runSSHImportCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 	tag := fs.String("tag", "ssh", "Enpass tag to assign to the entry.")
 	notes := fs.String("notes", "", "Optional notes.")
 	storePass := fs.Bool("keep-passphrase", true, "Store the key passphrase in the entry if the key is encrypted.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-import flags")
 	}
 
@@ -402,7 +437,7 @@ func runSSHKeygenCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 	algo := fs.String("algo", "ed25519", "Key algorithm: ed25519, ecdsa, rsa4096, or rsa2048.")
 	tag := fs.String("tag", "ssh", "Enpass tag to assign to the entry.")
 	notes := fs.String("notes", "", "Optional notes.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-keygen flags")
 	}
 
@@ -437,7 +472,7 @@ func runSSHKeygenCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 func runSSHPubCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	fs := flag.NewFlagSet(cmdSSHPub, flag.ExitOnError)
 	tag := fs.String("tag", "", "Filter keys by Enpass tag.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse ssh-pub flags")
 	}
 
@@ -469,17 +504,7 @@ func runSSHPubCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 // runSSHSignCommand is a gpg.ssh.program wrapper (analogous to 1Password's op-ssh-sign)
 // that points SSH_AUTH_SOCK at enpass-cli's agent socket and runs ssh-keygen.
 func runSSHSignCommand(logger *logrus.Logger, args *Args) {
-	socketPath := os.Getenv("ENPASS_SSH_AUTH_SOCK")
-	if socketPath == "" {
-		if cfgPath := sshagent.DefaultConfigPath(); cfgPath != "" {
-			if cfg, err := sshagent.LoadConfig(cfgPath); err == nil && cfg.Socket != "" {
-				socketPath = cfg.Socket
-			}
-		}
-	}
-	if socketPath == "" {
-		socketPath = sshagent.DefaultSocketPath()
-	}
+	socketPath := resolveAgentSocketForCLI(args, "")
 
 	sshKeygen, err := exec.LookPath("ssh-keygen")
 	if err != nil {
@@ -496,7 +521,7 @@ func runSSHSignCommand(logger *logrus.Logger, args *Args) {
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			os.Exit(exitErr.ExitCode())
+			os.Exit(exitExitCode(exitErr))
 		}
 		logger.WithError(err).Fatal("ssh-keygen failed")
 	}

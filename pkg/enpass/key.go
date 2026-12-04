@@ -38,8 +38,12 @@ func (v *Vault) generateMasterPassword(password []byte, keyfilePath string) ([]b
 	if err != nil {
 		return nil, err
 	}
+	defer clear(keyfileBytes)
 
-	return append(password, keyfileBytes...), nil
+	out := make([]byte, 0, len(password)+len(keyfileBytes))
+	out = append(out, password...)
+	out = append(out, keyfileBytes...)
+	return out, nil
 }
 
 // extractSalt : extract the encryption salt stored in the database
@@ -68,7 +72,11 @@ func (v *Vault) deriveKey(masterPassword []byte, salt []byte) ([]byte, error) {
 		return nil, errors.New("database encryption algo has changed, open up a github issue")
 	}
 
+	if v.vaultInfo.KDFIterations <= 0 || v.vaultInfo.KDFIterations > 10_000_000 {
+		return nil, errors.Errorf("invalid KDF iteration count: %d", v.vaultInfo.KDFIterations)
+	}
+
 	// The database key is derived from the master password
-	// and the database salt with 100k iterations of PBKDF2-HMAC-SHA512
+	// and the database salt with PBKDF2-HMAC-SHA512
 	return pbkdf2.Key(masterPassword, salt, v.vaultInfo.KDFIterations, sha512.Size, sha512.New), nil
 }

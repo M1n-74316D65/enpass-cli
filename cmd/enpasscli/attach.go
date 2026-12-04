@@ -52,11 +52,12 @@ func runAttachCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	case "get":
 		fs := flag.NewFlagSet("attach get", flag.ExitOnError)
 		outFile := fs.String("o", "", "Output file path (defaults to stdout).")
-		if err := fs.Parse(subArgs); err != nil {
+		force := fs.Bool("f", false, "Overwrite output file if it already exists.")
+		if err := fs.Parse(reorderFlagsForFlagSet(fs, subArgs)); err != nil {
 			logger.WithError(err).Fatal("could not parse attach get flags")
 		}
 		if fs.NArg() < 2 {
-			logger.Fatal("usage: enpass-cli attach get [-o file] <entry-filter> <attachment-name>")
+			logger.Fatal("usage: enpass-cli attach get [-o file] [-f] <entry-filter> <attachment-name>")
 		}
 		entry, err := pickUniqueEntry(vault, "", []string{fs.Arg(0)}, args)
 		if err != nil {
@@ -82,11 +83,18 @@ func runAttachCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 			logger.WithError(err).Fatal("could not read attachment")
 		}
 		if *outFile == "" {
-			_, _ = os.Stdout.Write(data)
+			if _, err := os.Stdout.Write(data); err != nil {
+				logger.WithError(err).Fatal("could not write attachment to stdout")
+			}
 			return
 		}
 		dest := config.ExpandPath(*outFile)
-		if err := os.WriteFile(dest, data, 0o600); err != nil {
+		if !*force {
+			if _, statErr := os.Lstat(dest); statErr == nil {
+				logger.Fatalf("output file %q already exists (pass -f to overwrite)", dest)
+			}
+		}
+		if err := writeFileAtomic(dest, data, 0o600); err != nil {
 			logger.WithError(err).Fatal("could not write attachment file")
 		}
 		fmt.Printf("Wrote %s (%d bytes)\n", dest, len(data))

@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -19,6 +20,47 @@ type SSHBookmark struct {
 	User     string
 	Port     int
 	Key      PublicKeyInfo
+}
+
+func isSafeSSHConfigToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x1f || r == 0x7f || unicode.IsSpace(r) || r == '"' || r == '\'' || r == '#' {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeSSHConfigPath(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == 0 || r == '"' {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizePubComment(s string) string {
+	s = strings.ToValidUTF8(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // BuildBookmarks merges host bookmarks from both [[ssh-keys]] config rules and
@@ -39,7 +81,7 @@ func BuildBookmarks(keys []LoadedKey, rules []KeyRuleConfig) []SSHBookmark {
 			var aliases []string
 			for _, h := range rule.Hosts {
 				h = strings.TrimSpace(h)
-				if h == "" {
+				if !isSafeSSHConfigToken(h) {
 					continue
 				}
 				if _, dup := seenAlias[strings.ToLower(h)]; dup {
@@ -49,11 +91,23 @@ func BuildBookmarks(keys []LoadedKey, rules []KeyRuleConfig) []SSHBookmark {
 				aliases = append(aliases, h)
 			}
 			if len(aliases) > 0 {
+				hostName := strings.TrimSpace(rule.HostName)
+				if hostName != "" && !isSafeSSHConfigToken(hostName) {
+					hostName = ""
+				}
+				user := strings.TrimSpace(rule.User)
+				if user != "" && !isSafeSSHConfigToken(user) {
+					user = ""
+				}
+				port := rule.Port
+				if port < 1 || port > 65535 {
+					port = 0
+				}
 				bookmarks = append(bookmarks, SSHBookmark{
 					Aliases:  aliases,
-					HostName: rule.HostName,
-					User:     rule.User,
-					Port:     rule.Port,
+					HostName: hostName,
+					User:     user,
+					Port:     port,
 					Key:      k.PublicKeyInfo,
 				})
 			}
@@ -64,7 +118,7 @@ func BuildBookmarks(keys []LoadedKey, rules []KeyRuleConfig) []SSHBookmark {
 			var aliases []string
 			for _, h := range bm.Aliases {
 				h = strings.TrimSpace(h)
-				if h == "" {
+				if !isSafeSSHConfigToken(h) {
 					continue
 				}
 				if _, dup := seenAlias[strings.ToLower(h)]; dup {
@@ -75,6 +129,17 @@ func BuildBookmarks(keys []LoadedKey, rules []KeyRuleConfig) []SSHBookmark {
 			}
 			if len(aliases) > 0 {
 				bm.Aliases = aliases
+				bm.HostName = strings.TrimSpace(bm.HostName)
+				if bm.HostName != "" && !isSafeSSHConfigToken(bm.HostName) {
+					bm.HostName = ""
+				}
+				bm.User = strings.TrimSpace(bm.User)
+				if bm.User != "" && !isSafeSSHConfigToken(bm.User) {
+					bm.User = ""
+				}
+				if bm.Port < 1 || bm.Port > 65535 {
+					bm.Port = 0
+				}
 				bm.Key = k.PublicKeyInfo
 				bookmarks = append(bookmarks, bm)
 			}
@@ -96,20 +161,124 @@ func ParseSSHURL(raw string) (user, host string, port int, ok bool) {
 	}
 	if u.User != nil {
 		user = u.User.Username()
+		if user != "" && !isSafeSSHConfigToken(user) {
+			return "", "", 0, false
+		}
 	}
 	host = u.Hostname()
+	if !isSafeSSHConfigToken(host) {
+		return "", "", 0, false
+	}
 	if p := u.Port(); p != "" {
-		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+		if n, err := strconv.Atoi(p); err == nil && n >= 1 && n <= 65535 {
 			port = n
+		} else {
+			return "", "", 0, false
 		}
 	}
 	return user, host, port, true
+}
+
+func validateSyncInputs(keys []LoadedKey, rules []KeyRuleConfig, socketPath string) error {
+	if socketPath != "" && !isSafeSSHConfigPath(socketPath) {
+		return fmt.Errorf("unsafe ssh-agent socket path %q", socketPath)
+	}
+	for _, rule := range rules {
+		for _, h := range rule.Hosts {
+			h = strings.TrimSpace(h)
+			if h != "" && !isSafeSSHConfigToken(h) {
+				return fmt.Errorf("unsafe SSH host alias %q in rule", h)
+			}
+		}
+		if hn := strings.TrimSpace(rule.HostName); hn != "" && !isSafeSSHConfigToken(hn) {
+			return fmt.Errorf("unsafe SSH HostName %q in rule", hn)
+		}
+		if u := strings.TrimSpace(rule.User); u != "" && !isSafeSSHConfigToken(u) {
+			return fmt.Errorf("unsafe SSH User %q in rule", u)
+		}
+		if rule.Port != 0 && (rule.Port < 1 || rule.Port > 65535) {
+			return fmt.Errorf("invalid SSH port %d in rule", rule.Port)
+		}
+	}
+	for _, k := range keys {
+		for _, bm := range k.Bookmarks {
+			for _, h := range bm.Aliases {
+				h = strings.TrimSpace(h)
+				if h != "" && !isSafeSSHConfigToken(h) {
+					return fmt.Errorf("unsafe SSH host alias %q in item %q", h, k.ItemTitle)
+				}
+			}
+			if hn := strings.TrimSpace(bm.HostName); hn != "" && !isSafeSSHConfigToken(hn) {
+				return fmt.Errorf("unsafe SSH HostName %q in item %q", hn, k.ItemTitle)
+			}
+			if u := strings.TrimSpace(bm.User); u != "" && !isSafeSSHConfigToken(u) {
+				return fmt.Errorf("unsafe SSH User %q in item %q", u, k.ItemTitle)
+			}
+			if bm.Port != 0 && (bm.Port < 1 || bm.Port > 65535) {
+				return fmt.Errorf("invalid SSH port %d in item %q", bm.Port, k.ItemTitle)
+			}
+		}
+	}
+	return nil
+}
+
+func ensureNonSymlinkDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("could not create %q: %w", dir, err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("could not lstat %q: %w", dir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%q is not a regular directory", dir)
+	}
+	return nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".enpass-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // SyncSSHConfig exports .pub files into <sshDir>/enpass/keys/, generates
 // <sshDir>/enpass/config with IdentityAgent + bookmark Host blocks, and
 // idempotently prepends `Include ~/.ssh/enpass/config` to <sshDir>/config.
 func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir string) (managedConfigPath string, keyCount int, err error) {
+	if err := validateSyncInputs(keys, rules, socketPath); err != nil {
+		return "", 0, err
+	}
+
 	if sshDir == "" {
 		home, herr := os.UserHomeDir()
 		if herr != nil {
@@ -117,28 +286,50 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 		}
 		sshDir = filepath.Join(home, ".ssh")
 	}
-	if err := os.MkdirAll(sshDir, 0o700); err != nil {
-		return "", 0, fmt.Errorf("could not create %q: %w", sshDir, err)
+	if err := ensureNonSymlinkDir(sshDir); err != nil {
+		return "", 0, err
 	}
 
 	enpassDir := filepath.Join(sshDir, "enpass")
+	if err := ensureNonSymlinkDir(enpassDir); err != nil {
+		return "", 0, err
+	}
 	keysDir := filepath.Join(enpassDir, "keys")
-	if err := os.MkdirAll(keysDir, 0o700); err != nil {
-		return "", 0, fmt.Errorf("could not create %q: %w", keysDir, err)
+	if err := ensureNonSymlinkDir(keysDir); err != nil {
+		return "", 0, err
 	}
 
 	pubPaths := make(map[string]string, len(keys))
+	activePubFiles := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
 		fileName := sanitizeKeyFilename(k.ItemTitle, k.Fingerprint) + ".pub"
 		pubPath := filepath.Join(keysDir, fileName)
-		pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.PublicKey)))
-		if k.Comment != "" {
-			pubLine += " " + k.Comment
+		if !isSafeSSHConfigPath(pubPath) {
+			return "", 0, fmt.Errorf("unsafe public key path %q", pubPath)
 		}
-		if err := os.WriteFile(pubPath, []byte(pubLine+"\n"), 0o644); err != nil {
+		pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k.PublicKey)))
+		if comment := sanitizePubComment(k.Comment); comment != "" {
+			pubLine += " " + comment
+		}
+		if err := writeFileAtomic(pubPath, []byte(pubLine+"\n"), 0o644); err != nil {
 			return "", 0, fmt.Errorf("could not write %q: %w", pubPath, err)
 		}
 		pubPaths[k.Fingerprint] = pubPath
+		activePubFiles[pubPath] = struct{}{}
+	}
+
+	if len(keys) > 0 {
+		if entries, derr := os.ReadDir(keysDir); derr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".pub") {
+					continue
+				}
+				full := filepath.Join(keysDir, ent.Name())
+				if _, keep := activePubFiles[full]; !keep {
+					_ = os.Remove(full)
+				}
+			}
+		}
 	}
 
 	bookmarks := BuildBookmarks(keys, rules)
@@ -147,6 +338,24 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 	b.WriteString("# Managed by enpass-cli (do not edit manually; run `enpass-cli ssh-sync-config` to refresh)\n\n")
 
 	for _, bm := range bookmarks {
+		if len(bm.Aliases) == 0 {
+			continue
+		}
+		for _, a := range bm.Aliases {
+			if !isSafeSSHConfigToken(a) {
+				return "", 0, fmt.Errorf("unsafe SSH host alias %q", a)
+			}
+		}
+		if bm.HostName != "" && !isSafeSSHConfigToken(bm.HostName) {
+			return "", 0, fmt.Errorf("unsafe SSH HostName %q", bm.HostName)
+		}
+		if bm.User != "" && !isSafeSSHConfigToken(bm.User) {
+			return "", 0, fmt.Errorf("unsafe SSH User %q", bm.User)
+		}
+		if bm.Port != 0 && (bm.Port < 1 || bm.Port > 65535) {
+			return "", 0, fmt.Errorf("invalid SSH port %d", bm.Port)
+		}
+
 		b.WriteString("Host " + strings.Join(bm.Aliases, " ") + "\n")
 		if bm.HostName != "" {
 			b.WriteString("    HostName " + bm.HostName + "\n")
@@ -158,7 +367,7 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 			b.WriteString(fmt.Sprintf("    Port %d\n", bm.Port))
 		}
 		if pubPath, ok := pubPaths[bm.Key.Fingerprint]; ok {
-			b.WriteString(fmt.Sprintf("    IdentityFile %q\n", pubPath))
+			b.WriteString(fmt.Sprintf("    IdentityFile \"%s\"\n", pubPath))
 			b.WriteString("    IdentitiesOnly yes\n")
 		}
 		b.WriteString("\n")
@@ -166,11 +375,11 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 
 	if runtime.GOOS != "windows" && socketPath != "" {
 		b.WriteString("Host *\n")
-		b.WriteString(fmt.Sprintf("    IdentityAgent %q\n", socketPath))
+		b.WriteString(fmt.Sprintf("    IdentityAgent \"%s\"\n", socketPath))
 	}
 
 	managedConfigPath = filepath.Join(enpassDir, "config")
-	if err := os.WriteFile(managedConfigPath, []byte(b.String()), 0o600); err != nil {
+	if err := writeFileAtomic(managedConfigPath, []byte(b.String()), 0o600); err != nil {
 		return "", 0, fmt.Errorf("could not write %q: %w", managedConfigPath, err)
 	}
 
@@ -181,13 +390,48 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 	return managedConfigPath, len(keys), nil
 }
 
+// EnsureSSHConfigInclude idempotently ensures `<sshDir>/config` has a top-level
+// `Include` directive pointing to `<sshDir>/enpass/config` without rewriting
+// `<sshDir>/enpass/config` itself.
+func EnsureSSHConfigInclude(sshDir string) error {
+	if sshDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		sshDir = filepath.Join(home, ".ssh")
+	}
+	if err := ensureNonSymlinkDir(sshDir); err != nil {
+		return err
+	}
+	managedConfigPath := filepath.Join(sshDir, "enpass", "config")
+	return ensureSSHConfigInclude(filepath.Join(sshDir, "config"), managedConfigPath)
+}
+
+func formatIncludeDirective(target string) string {
+	if strings.ContainsAny(target, " \t") {
+		return fmt.Sprintf("Include \"%s\"", target)
+	}
+	return "Include " + target
+}
+
 func ensureSSHConfigInclude(mainConfigPath, includePath string) error {
-	includeLine := fmt.Sprintf("Include %q", includePath)
+	if !isSafeSSHConfigPath(includePath) {
+		return fmt.Errorf("unsafe include path %q", includePath)
+	}
+
+	candidates := []string{includePath}
+	includeTarget := includePath
 	if home, err := os.UserHomeDir(); err == nil {
 		if rel, err := filepath.Rel(home, includePath); err == nil && !strings.HasPrefix(rel, "..") {
-			includeLine = "Include ~/" + filepath.ToSlash(rel)
+			tilde := "~/" + filepath.ToSlash(rel)
+			if isSafeSSHConfigPath(tilde) {
+				includeTarget = tilde
+				candidates = append(candidates, tilde)
+			}
 		}
 	}
+	includeLine := formatIncludeDirective(includeTarget)
 
 	existing, err := os.ReadFile(mainConfigPath)
 	if err != nil && !os.IsNotExist(err) {
@@ -195,7 +439,7 @@ func ensureSSHConfigInclude(mainConfigPath, includePath string) error {
 	}
 
 	content := string(existing)
-	if strings.Contains(content, includeLine) || strings.Contains(content, includePath) {
+	if hasTopLevelInclude(content, candidates) {
 		return nil
 	}
 
@@ -203,7 +447,36 @@ func ensureSSHConfigInclude(mainConfigPath, includePath string) error {
 	if len(existing) == 0 {
 		updated = includeLine + "\n"
 	}
-	return os.WriteFile(mainConfigPath, []byte(updated), 0o600)
+	return writeFileAtomic(mainConfigPath, []byte(updated), 0o600)
+}
+
+func hasTopLevelInclude(content string, targets []string) bool {
+	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) == 0 {
+			continue
+		}
+		kw := strings.ToLower(fields[0])
+		if kw == "host" || kw == "match" {
+			// Any Include after the first Host/Match block is conditional in OpenSSH.
+			return false
+		}
+		if kw == "include" && len(fields) >= 2 {
+			arg := strings.TrimSpace(trimmed[len(fields[0]):])
+			arg = strings.Trim(arg, `"`)
+			for _, t := range targets {
+				if arg == t {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func sanitizeKeyFilename(title, fp string) string {

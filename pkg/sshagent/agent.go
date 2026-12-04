@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
+
+const maxSessionHops = 16
 
 var (
 	errReadOnlyAgent = errors.New("operation not supported: keys are managed by Enpass")
@@ -23,19 +27,22 @@ var (
 // kernel peer credentials and OpenSSH session-bind state.
 type EnpassAgent struct {
 	mu              sync.RWMutex
+	unlockMu        sync.Mutex
 	keys            []LoadedKey
 	pubCache        []PublicKeyInfo
 	locked          bool
+	lockGen         uint64
 	cachePublicKeys bool
 	autoLock        time.Duration
 	lastActivity    time.Time
 	startedAt       time.Time
 	audit           []AuditEntry
 
-	policy     *PolicyEngine
-	reloadFunc func() ([]LoadedKey, bool, error)
-	unlockFunc UnlockFunc
-	onLock     func() // optional hook to wipe DBKey in caller
+	policy      *PolicyEngine
+	reloadFunc  func() ([]LoadedKey, bool, error)
+	unlockFunc  UnlockFunc
+	onLock      func() // optional hook to wipe DBKey in caller
+	onListening func()
 }
 
 // NewEnpassAgent constructs an EnpassAgent pre-loaded with initialKeys.
@@ -49,6 +56,7 @@ func NewEnpassAgent(initialKeys []LoadedKey, opts AgentOptions) *EnpassAgent {
 		policy:          NewPolicyEngine(opts.ApprovalMode, opts.ApprovalTTL, opts.Prompter),
 		reloadFunc:      opts.ReloadFunc,
 		unlockFunc:      opts.UnlockFunc,
+		onListening:     opts.OnListening,
 	}
 	a.setKeysLocked(initialKeys)
 	return a
@@ -60,6 +68,25 @@ func (a *EnpassAgent) SetOnLock(fn func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.onLock = fn
+}
+
+func (a *EnpassAgent) notifyListening() {
+	a.mu.RLock()
+	fn := a.onListening
+	a.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func zeroLoadedKeys(keys []LoadedKey) {
+	for i := range keys {
+		if keys[i].zeroFunc != nil {
+			keys[i].zeroFunc()
+			keys[i].zeroFunc = nil
+		}
+		keys[i].Signer = nil
+	}
 }
 
 // NewConnAgent creates a per-connection ExtendedAgent bound to peer.
@@ -75,6 +102,9 @@ func (a *EnpassAgent) KeyCount() int {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.locked {
+		if !a.cachePublicKeys {
+			return 0
+		}
 		return len(a.pubCache)
 	}
 	return len(a.keys)
@@ -115,20 +145,33 @@ func (a *EnpassAgent) StartAutoLock(ctx context.Context) {
 }
 
 func (a *EnpassAgent) checkAutoLock() {
-	a.mu.RLock()
+	a.mu.Lock()
 	shouldLock := !a.locked && a.autoLock > 0 && time.Since(a.lastActivity) >= a.autoLock
-	a.mu.RUnlock()
-	if shouldLock {
-		a.LockAgent()
+	if !shouldLock {
+		a.mu.Unlock()
+		return
 	}
+	onLock := a.lockAgentLocked()
+	a.mu.Unlock()
+
+	a.policy.Clear()
+	if onLock != nil {
+		onLock()
+	}
+}
+
+func (a *EnpassAgent) lockAgentLocked() func() {
+	a.lockGen++
+	zeroLoadedKeys(a.keys)
+	a.keys = nil
+	a.locked = true
+	return a.onLock
 }
 
 // LockAgent clears all private key signers and cached approvals from memory.
 func (a *EnpassAgent) LockAgent() {
 	a.mu.Lock()
-	a.keys = nil
-	a.locked = true
-	onLock := a.onLock
+	onLock := a.lockAgentLocked()
 	a.mu.Unlock()
 
 	a.policy.Clear()
@@ -145,22 +188,28 @@ func (a *EnpassAgent) SetKeys(keys []LoadedKey) {
 }
 
 func (a *EnpassAgent) setKeysLocked(keys []LoadedKey) {
+	zeroLoadedKeys(a.keys)
 	copied := make([]LoadedKey, len(keys))
 	copy(copied, keys)
 	a.keys = copied
 	a.locked = false
 	a.lastActivity = time.Now()
 
-	pub := make([]PublicKeyInfo, len(copied))
-	for i, k := range copied {
-		pub[i] = k.PublicKeyInfo
+	if a.cachePublicKeys {
+		pub := make([]PublicKeyInfo, len(copied))
+		for i, k := range copied {
+			pub[i] = k.PublicKeyInfo
+		}
+		a.pubCache = pub
+	} else {
+		a.pubCache = nil
 	}
-	a.pubCache = pub
 }
 
 func (a *EnpassAgent) maybeReload() {
 	a.mu.RLock()
 	locked := a.locked
+	gen := a.lockGen
 	reload := a.reloadFunc
 	a.mu.RUnlock()
 	if locked || reload == nil {
@@ -170,7 +219,13 @@ func (a *EnpassAgent) maybeReload() {
 	if err != nil || !changed {
 		return
 	}
-	a.SetKeys(keys)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.locked || a.lockGen != gen {
+		zeroLoadedKeys(keys)
+		return
+	}
+	a.setKeysLocked(keys)
 }
 
 func (a *EnpassAgent) listKeys() []*agent.Key {
@@ -205,25 +260,29 @@ func (a *EnpassAgent) listKeys() []*agent.Key {
 	return out
 }
 
-func (a *EnpassAgent) findKey(pubBlob []byte) (LoadedKey, PublicKeyInfo, bool, bool) {
+func (a *EnpassAgent) findKey(pubBlob []byte) (LoadedKey, PublicKeyInfo, bool, bool, uint64) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
 	if !a.locked {
 		for _, k := range a.keys {
 			if bytes.Equal(k.PublicKey.Marshal(), pubBlob) {
-				return k, k.PublicKeyInfo, true, false
+				return k, k.PublicKeyInfo, true, false, a.lockGen
 			}
 		}
-		return LoadedKey{}, PublicKeyInfo{}, false, false
+		return LoadedKey{}, PublicKeyInfo{}, false, false, a.lockGen
+	}
+
+	if !a.cachePublicKeys {
+		return LoadedKey{}, PublicKeyInfo{}, false, true, a.lockGen
 	}
 
 	for _, p := range a.pubCache {
 		if bytes.Equal(p.PublicKey.Marshal(), pubBlob) {
-			return LoadedKey{}, p, true, true
+			return LoadedKey{}, p, true, true, a.lockGen
 		}
 	}
-	return LoadedKey{}, PublicKeyInfo{}, false, true
+	return LoadedKey{}, PublicKeyInfo{}, false, true, a.lockGen
 }
 
 func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags, peer PeerInfo, forwarded bool, hops []SessionBindHop) (*ssh.Signature, error) {
@@ -231,14 +290,23 @@ func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.
 		return nil, errors.New("nil public key")
 	}
 
+	if !forwarded && len(hops) == 1 && !hops[0].IsForwarding {
+		if err := verifyBoundUserauthSession(data, hops[0].SessionID); err != nil {
+			return nil, err
+		}
+	}
+
 	a.maybeReload()
 	pubBlob := key.Marshal()
-	loaded, pubInfo, found, locked := a.findKey(pubBlob)
+	loaded, pubInfo, found, locked, gen := a.findKey(pubBlob)
 	if !found {
+		if locked && !a.cachePublicKeys {
+			return nil, errAgentLocked
+		}
 		return nil, errors.New("key not found in agent")
 	}
 
-	// If locked, reject forwarded silent unlocks and require explicit unlock.
+	// If locked, reject forwarded silent unlocks and require explicit serialized unlock.
 	if locked {
 		if forwarded {
 			return nil, errAgentLocked
@@ -246,12 +314,18 @@ func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.
 		if a.unlockFunc == nil {
 			return nil, errAgentLocked
 		}
-		keys, err := a.unlockFunc()
-		if err != nil {
-			return nil, fmt.Errorf("agent unlock failed: %w", err)
+		a.unlockMu.Lock()
+		loaded, pubInfo, found, locked, gen = a.findKey(pubBlob)
+		if locked {
+			keys, err := a.unlockFunc()
+			if err != nil {
+				a.unlockMu.Unlock()
+				return nil, fmt.Errorf("agent unlock failed: %w", err)
+			}
+			a.SetKeys(keys)
+			loaded, pubInfo, found, locked, gen = a.findKey(pubBlob)
 		}
-		a.SetKeys(keys)
-		loaded, pubInfo, found, locked = a.findKey(pubBlob)
+		a.unlockMu.Unlock()
 		if !found || locked {
 			return nil, errors.New("key unavailable after unlock")
 		}
@@ -276,7 +350,19 @@ func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.
 		return nil, fmt.Errorf("signing denied: %w", err)
 	}
 
-	sig, err := signPayload(loaded.Signer, data, flags)
+	// Verify agent was not locked while waiting for interactive approval.
+	a.mu.RLock()
+	stillValid := !a.locked && a.lockGen == gen && loaded.Signer != nil
+	var sig *ssh.Signature
+	var err error
+	if stillValid {
+		sig, err = signPayload(loaded.Signer, data, flags)
+	}
+	a.mu.RUnlock()
+	if !stillValid {
+		a.policy.Clear()
+		return nil, errAgentLocked
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -295,6 +381,56 @@ func (a *EnpassAgent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.
 	a.mu.Unlock()
 
 	return sig, nil
+}
+
+// verifyBoundUserauthSession checks that if data is an OpenSSH SSH_MSG_USERAUTH_REQUEST
+// signed payload, its embedded session_id matches the session bound via session-bind@openssh.com.
+func verifyBoundUserauthSession(data []byte, boundSessionID []byte) error {
+	if len(data) < 4 {
+		return nil
+	}
+	sessLen := binary.BigEndian.Uint32(data[:4])
+	if int(sessLen) > len(data)-4-1 {
+		return nil
+	}
+	pos := 4 + int(sessLen)
+	if data[pos] != 50 { // SSH_MSG_USERAUTH_REQUEST
+		return nil
+	}
+	sessionID := data[4:pos]
+	pos++
+
+	readSSHString := func() (string, bool) {
+		if pos+4 > len(data) {
+			return "", false
+		}
+		l := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+		pos += 4
+		if l < 0 || pos+l > len(data) {
+			return "", false
+		}
+		s := string(data[pos : pos+l])
+		pos += l
+		return s, true
+	}
+
+	if _, ok := readSSHString(); !ok {
+		return nil
+	}
+	service, ok := readSSHString()
+	if !ok {
+		return nil
+	}
+	method, ok := readSSHString()
+	if !ok {
+		return nil
+	}
+	if service == "ssh-connection" || method == "publickey" {
+		if !bytes.Equal(sessionID, boundSessionID) {
+			return errors.New("signing denied: userauth session ID does not match bound session")
+		}
+	}
+	return nil
 }
 
 func signPayload(signer ssh.Signer, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
@@ -386,12 +522,38 @@ func (c *connAgent) Unlock(_ []byte) error {
 	if c.backend.unlockFunc == nil {
 		return errors.New("interactive unlock is not configured")
 	}
+	c.backend.unlockMu.Lock()
+	defer c.backend.unlockMu.Unlock()
 	keys, err := c.backend.unlockFunc()
 	if err != nil {
 		return err
 	}
 	c.backend.SetKeys(keys)
 	return nil
+}
+
+type policySigner struct {
+	conn *connAgent
+	pub  ssh.PublicKey
+}
+
+func (s *policySigner) PublicKey() ssh.PublicKey {
+	return s.pub
+}
+
+func (s *policySigner) Sign(_ io.Reader, data []byte) (*ssh.Signature, error) {
+	return s.conn.SignWithFlags(s.pub, data, 0)
+}
+
+func (s *policySigner) SignWithAlgorithm(_ io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	var flags agent.SignatureFlags
+	switch algorithm {
+	case ssh.KeyAlgoRSASHA256:
+		flags = agent.SignatureFlagRsaSha256
+	case ssh.KeyAlgoRSASHA512:
+		flags = agent.SignatureFlagRsaSha512
+	}
+	return s.conn.SignWithFlags(s.pub, data, flags)
 }
 
 func (c *connAgent) Signers() ([]ssh.Signer, error) {
@@ -402,7 +564,7 @@ func (c *connAgent) Signers() ([]ssh.Signer, error) {
 	}
 	signers := make([]ssh.Signer, 0, len(c.backend.keys))
 	for _, k := range c.backend.keys {
-		signers = append(signers, k.Signer)
+		signers = append(signers, &policySigner{conn: c, pub: k.PublicKey})
 	}
 	return signers, nil
 }
@@ -417,8 +579,20 @@ func (c *connAgent) Extension(extensionType string, contents []byte) ([]byte, er
 			return nil, err
 		}
 		c.mu.Lock()
+		defer c.mu.Unlock()
+		if len(c.boundHops) >= maxSessionHops {
+			return nil, errors.New("session-bind hop limit exceeded")
+		}
+		if len(c.boundHops) > 0 {
+			last := c.boundHops[len(c.boundHops)-1]
+			if !last.IsForwarding {
+				return nil, errors.New("cannot extend non-forwarding bound session")
+			}
+			if !hop.IsForwarding {
+				return nil, errors.New("cannot transition forwarding session to non-forwarding bind")
+			}
+		}
 		c.boundHops = append(c.boundHops, hop)
-		c.mu.Unlock()
 		// Returning nil, nil causes agent.ServeAgent to reply with SSH_AGENT_SUCCESS.
 		return nil, nil
 	default:

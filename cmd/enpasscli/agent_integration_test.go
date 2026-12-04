@@ -13,11 +13,39 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func shortSocketTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ep-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
 
 const integrationVaultPassword = "absolutely-No-clue"
 
@@ -232,7 +260,7 @@ func TestCLI_SSHKeyLifecycle_Clone_SSHAuth_GitSign_And_HotReload(t *testing.T) {
 	}
 
 	// === Step 3: Start enpass-cli ssh-agent on Machine B using agent.toml ===
-	sockPath := filepath.Join(t.TempDir(), "agent.sock")
+	sockPath := filepath.Join(shortSocketTempDir(t), "agent.sock")
 	agentConfigPath := filepath.Join(t.TempDir(), "agent.toml")
 	agentTOML := fmt.Sprintf(`
 socket = %q
@@ -263,7 +291,7 @@ vault = "MachineB"
 
 	agentCmd := exec.CommandContext(agentCtx, bin, "ssh-agent", "-agent-config="+agentConfigPath)
 	agentCmd.Env = append(os.Environ(), "MASTERPW="+integrationVaultPassword)
-	var agentOut, agentErr bytes.Buffer
+	var agentOut, agentErr syncBuffer
 	agentCmd.Stdout = &agentOut
 	agentCmd.Stderr = &agentErr
 	if err := agentCmd.Start(); err != nil {
@@ -286,6 +314,8 @@ vault = "MachineB"
 		time.Sleep(50 * time.Millisecond)
 	}
 	if dialErr != nil {
+		stopAgent()
+		_ = agentCmd.Wait()
 		t.Fatalf("ssh-agent socket did not become ready: %v\nstdout:\n%s\nstderr:\n%s", dialErr, agentOut.String(), agentErr.String())
 	}
 
@@ -406,11 +436,13 @@ vault = "MachineB"
 	})
 
 	// === Step 6: Hot-reload — add a 4th key while the agent is already running ===
-	time.Sleep(50 * time.Millisecond)
 	_ = runCLI(t, bin, nil,
 		"-vault="+machineBVault, "ssh-keygen",
 		"-title=HotReload Key", "-algo=ed25519", "-tag=ssh",
 	)
+	// Ensure vault mtime strictly advances even on 1-second timestamp filesystems.
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(filepath.Join(machineBVault, "vault.enpassdb"), future, future)
 
 	var hotOut string
 	for i := 0; i < 20; i++ {

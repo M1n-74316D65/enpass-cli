@@ -109,7 +109,12 @@ func TestControlSocket_Status_Lock_Reload(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sockPath := filepath.Join(t.TempDir(), "agent.sock")
+	sockDir, err := os.MkdirTemp("/tmp", "ep-ctl-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "agent.sock")
 	stopCtl, err := startControlListener(ctx, backend, sockPath)
 	if err != nil {
 		t.Fatalf("startControlListener: %v", err)

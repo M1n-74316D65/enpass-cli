@@ -2,8 +2,6 @@ package daemon
 
 import (
 	"os"
-	"path/filepath"
-	"runtime"
 	"time"
 )
 
@@ -36,20 +34,5 @@ func DefaultSocketPath() string {
 	if env := os.Getenv("ENPASS_SESSION_SOCK"); env != "" {
 		return env
 	}
-	if runtime.GOOS == "windows" {
-		return `\\.\pipe\enpass-cli-session`
-	}
-	if runtime.GOOS == "linux" {
-		if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
-			return filepath.Join(xdg, "enpass-cli", "session.sock")
-		}
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(os.TempDir(), "enpass-cli-session.sock")
-	}
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Caches", "enpass-cli", "session.sock")
-	}
-	return filepath.Join(home, ".enpass-cli", "session.sock")
+	return platformDefaultSocketPath()
 }

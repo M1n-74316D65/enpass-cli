@@ -60,7 +60,7 @@ func inspectUnixPeer(conn net.Conn) (PeerInfo, error) {
 	// Re-read starttime after reading exe to defend against PID reuse.
 	_, startTime2, _, err := readLinuxProcStat(peer.PID)
 	if err != nil || startTime2 != startTime {
-		return peer, fmt.Errorf("peer process %d exited or reused during inspection", peer.PID)
+		return peer, nil
 	}
 
 	peer.StartTime = startTime
@@ -72,36 +72,68 @@ func inspectUnixPeer(conn net.Conn) (PeerInfo, error) {
 
 	// Walk ancestor process tree to identify the invoking terminal/IDE/GUI app.
 	chain := []string{leafName}
-	appName := leafName
-	appStart := startTime
-	foundNonWrapper := !isThinWrapper(leafName)
+	appName := ""
+	appPath := ""
+	var appStart int64
+	foundNonWrapper := !isThinWrapper(leafName) && !isLinuxSubreaper(leafName)
+	if foundNonWrapper {
+		appName = leafName
+		appPath = exePath
+		appStart = startTime
+	}
 
+	childStart := startTime
 	curPID := ppid
 	for depth := 0; depth < 16 && curPID > 1; depth++ {
 		nextPPID, st, pComm, err := readLinuxProcStat(curPID)
-		if err != nil {
+		if err != nil || st > childStart {
+			break
+		}
+		pExe, _ := os.Readlink(fmt.Sprintf("/proc/%d/exe", curPID))
+		// Re-verify starttime against PID reuse.
+		if _, st2, _, err2 := readLinuxProcStat(curPID); err2 != nil || st2 != st {
 			break
 		}
 		name := pComm
-		if pExe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", curPID)); err == nil && pExe != "" {
+		if pExe != "" {
 			name = filepath.Base(pExe)
+		}
+		if isLinuxSubreaper(name) {
+			break
 		}
 		chain = append([]string{name}, chain...)
 		if !foundNonWrapper && !isThinWrapper(name) {
 			appName = name
+			appPath = pExe
 			appStart = st
 			foundNonWrapper = true
 		}
 		if nextPPID == curPID {
 			break
 		}
+		childStart = st
 		curPID = nextPPID
 	}
 
+	if appName == "" {
+		appName = leafName
+		appPath = exePath
+		appStart = startTime
+	}
+
 	peer.AppName = appName
+	peer.AppPath = appPath
 	peer.AppStartTime = appStart
 	peer.ProcessChain = chain
 	return peer, nil
+}
+
+func isLinuxSubreaper(name string) bool {
+	switch strings.ToLower(strings.TrimPrefix(name, "-")) {
+	case "systemd", "init":
+		return true
+	}
+	return false
 }
 
 func isThinWrapper(name string) bool {

@@ -28,7 +28,7 @@ func DefaultSocketPath() string {
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return filepath.Join(os.TempDir(), "enpass-cli-agent.sock")
+		return filepath.Join(os.TempDir(), fmt.Sprintf("enpass-cli-%d", os.Getuid()), "agent.sock")
 	}
 	if runtime.GOOS == "darwin" {
 		return filepath.Join(home, "Library", "Caches", "enpass-cli", "agent.sock")
@@ -65,7 +65,6 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, socketPath string
 
 	defer func() {
 		_ = ln.Close()
-		_ = os.Remove(socketPath)
 		backend.LockAgent()
 	}()
 
@@ -76,17 +75,20 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, socketPath string
 	}
 
 	backend.StartAutoLock(ctx)
+	backend.notifyListening()
 
 	var (
 		wg      sync.WaitGroup
 		connsMu sync.Mutex
+		closing bool
 		conns   = make(map[net.Conn]struct{})
 	)
 
 	go func() {
 		<-ctx.Done()
-		_ = ln.Close()
 		connsMu.Lock()
+		closing = true
+		_ = ln.Close()
 		for c := range conns {
 			_ = c.Close()
 		}
@@ -94,6 +96,7 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, socketPath string
 	}()
 
 	myUID := uint32(os.Getuid())
+	backoff := 5 * time.Millisecond
 
 	for {
 		conn, err := ln.Accept()
@@ -105,29 +108,46 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, socketPath string
 			if logger != nil {
 				logger.WithError(err).Warn("ssh-agent accept error")
 			}
+			select {
+			case <-ctx.Done():
+				wg.Wait()
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
 			continue
 		}
+		backoff = 5 * time.Millisecond
 
 		peer, peerErr := inspectUnixPeer(conn)
 		if peerErr != nil && logger != nil {
 			logger.WithError(peerErr).Debug("could not inspect peer credentials")
 		}
-		if peer.Verified && peer.UID != myUID {
+		if peerErr != nil || !peer.Verified || peer.UID != myUID {
 			if logger != nil {
 				logger.WithFields(logrus.Fields{
+					"verified": peer.Verified,
 					"peer_uid": peer.UID,
 					"my_uid":   myUID,
-				}).Warn("rejecting ssh-agent connection from different UID")
+				}).Warn("rejecting ssh-agent connection with unverified or mismatched UID")
 			}
 			_ = conn.Close()
 			continue
 		}
 
 		connsMu.Lock()
+		if closing {
+			connsMu.Unlock()
+			_ = conn.Close()
+			wg.Wait()
+			return nil
+		}
 		conns[conn] = struct{}{}
+		wg.Add(1)
 		connsMu.Unlock()
 
-		wg.Add(1)
 		go func(c net.Conn, p PeerInfo) {
 			defer wg.Done()
 			defer func() {
@@ -151,12 +171,12 @@ func ensurePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("could not create socket directory %q: %w", dir, err)
 	}
-	info, err := os.Stat(dir)
+	info, err := os.Lstat(dir)
 	if err != nil {
 		return fmt.Errorf("could not stat socket directory %q: %w", dir, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("socket parent %q is not a directory", dir)
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("socket parent %q is not a regular directory", dir)
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		if int(st.Uid) != os.Getuid() {
@@ -172,8 +192,15 @@ func ensurePrivateDir(dir string) error {
 }
 
 func cleanStaleSocket(socketPath string) error {
-	if _, err := os.Lstat(socketPath); os.IsNotExist(err) {
-		return nil
+	info, err := os.Lstat(socketPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("could not stat existing socket path %q: %w", socketPath, err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("refusing to remove non-socket file at %q", socketPath)
 	}
 	// Probe whether an active agent is already listening.
 	conn, err := net.DialTimeout("unix", socketPath, 200*time.Millisecond)

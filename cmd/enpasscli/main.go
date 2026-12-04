@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hazcod/enpass-cli/pkg/clipboard"
 	"github.com/hazcod/enpass-cli/pkg/config"
 	"github.com/hazcod/enpass-cli/pkg/daemon"
 	"github.com/hazcod/enpass-cli/pkg/enpass"
@@ -174,15 +175,19 @@ func (args *Args) parse() {
 	}
 }
 
-func prompt(logger *logrus.Logger, args *Args, msg string) string {
-	if !*args.nonInteractive {
-		if response, err := ask.HiddenAsk("Enter " + msg + ": "); err != nil {
-			logger.WithError(err).Fatal("could not prompt for " + msg)
-		} else {
-			return response
-		}
+func promptErr(args *Args, msg string) (string, error) {
+	if *args.nonInteractive {
+		return "", nil
 	}
-	return ""
+	return ask.HiddenAsk("Enter " + msg + ": ")
+}
+
+func prompt(logger *logrus.Logger, args *Args, msg string) string {
+	response, err := promptErr(args, msg)
+	if err != nil {
+		logger.WithError(err).Fatal("could not prompt for " + msg)
+	}
+	return response
 }
 
 func printHelp() {
@@ -566,7 +571,7 @@ func envEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 			entries := make(map[string][]enpass.Card)
 			var order []string
 			for _, c := range cards {
-				if c.IsDeleted() || c.IsTrashed() {
+				if c.IsDeleted() || c.IsTrashed() || c.IsArchived() {
 					continue
 				}
 				if _, seen := entries[c.UUID]; !seen {
@@ -582,26 +587,39 @@ func envEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 				logger.Fatalf("multiple entries match filter for %s, refine your filter", varName)
 			}
 
-			// Find the field matching -field label.
+			// Find the field matching -field (notes, Label, or Type).
 			fields := entries[order[0]]
-			var match *enpass.Card
-			for i, c := range fields {
-				if strings.EqualFold(c.Label, *args.field) {
-					match = &fields[i]
-					break
+			wantField := strings.TrimSpace(*args.field)
+			if strings.EqualFold(wantField, "notes") || strings.EqualFold(wantField, "note") {
+				value = fields[0].Note
+			} else {
+				var match *enpass.Card
+				for i, c := range fields {
+					if strings.EqualFold(c.Label, wantField) {
+						match = &fields[i]
+						break
+					}
 				}
-			}
+				if match == nil {
+					for i, c := range fields {
+						if strings.EqualFold(c.Type, wantField) {
+							match = &fields[i]
+							break
+						}
+					}
+				}
 
-			if match == nil {
-				logger.Fatalf("no field %q found in entry for %s", *args.field, varName)
-			}
+				if match == nil {
+					logger.Fatalf("no field %q found in entry for %s", *args.field, varName)
+				}
 
-			decrypted, err := match.Decrypt()
-			if err != nil {
-				logger.WithError(err).Fatalf("could not decrypt field %q for %s", *args.field, varName)
-			}
+				decrypted, err := match.Decrypt()
+				if err != nil {
+					logger.WithError(err).Fatalf("could not decrypt field %q for %s", *args.field, varName)
+				}
 
-			value = decrypted
+				value = decrypted
+			}
 		}
 
 		if jsonResult != nil {
@@ -683,10 +701,11 @@ func ui(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		})
 	}
 
+	clipboard.Primary = *args.clipboardPrimary
 	err = tui.Run(entries, tui.Options{
 		IncludeTrashed:  *args.trashed,
 		IncludeArchived: *args.archived,
-		ClipboardClear:  resolveClipboardClearDuration(args),
+		ClipboardClear:  resolveClipboardClearDuration(logger, args),
 		OnTrash: func(entryUUID string) error {
 			return vault.TrashEntry(entryUUID)
 		},
@@ -696,7 +715,7 @@ func ui(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	}
 }
 
-func assembleVaultCredentials(logger *logrus.Logger, args *Args, store credentialStore) *enpass.VaultCredentials {
+func assembleVaultCredentialsErr(logger *logrus.Logger, args *Args, store credentialStore) (*enpass.VaultCredentials, error) {
 	credentials := &enpass.VaultCredentials{
 		Password:    os.Getenv("MASTERPW"),
 		KeyfilePath: *args.keyFilePath,
@@ -705,16 +724,28 @@ func assembleVaultCredentials(logger *logrus.Logger, args *Args, store credentia
 	if !credentials.IsComplete() && store != nil {
 		var err error
 		if credentials.DBKey, err = store.Read(); err != nil {
-			logger.WithError(err).Fatal("could not read credentials from store")
+			return nil, fmt.Errorf("could not read credentials from store: %w", err)
 		}
 		logger.Debug("read credentials from store")
 	}
 
 	if !credentials.IsComplete() {
-		credentials.Password = prompt(logger, args, "vault password")
+		pw, err := promptErr(args, "vault password")
+		if err != nil {
+			return nil, fmt.Errorf("could not prompt for vault password: %w", err)
+		}
+		credentials.Password = pw
 	}
 
-	return credentials
+	return credentials, nil
+}
+
+func assembleVaultCredentials(logger *logrus.Logger, args *Args, store credentialStore) *enpass.VaultCredentials {
+	creds, err := assembleVaultCredentialsErr(logger, args, store)
+	if err != nil {
+		logger.WithError(err).Fatal("could not assemble vault credentials")
+	}
+	return creds
 }
 
 // resolveVaultCredentials checks the in-memory session daemon first (for instant
@@ -797,57 +828,87 @@ func resolveVaultCredentials(logger *logrus.Logger, args *Args, vc config.VaultC
 	return creds, store
 }
 
-func initializeStore(logger *logrus.Logger, args *Args) *unlock.SecureStore {
+func initializeStoreErr(logger *logrus.Logger, args *Args) (*unlock.SecureStore, error) {
 	vaultPath, _ := filepath.EvalSymlinks(*args.vaultPath)
 	if vaultPath == "" {
 		vaultPath = *args.vaultPath
 	}
-	store, err := unlock.NewSecureStore(filepath.Base(vaultPath), logger.Level)
+	store, err := unlock.NewSecureStore(vaultPath, logger.Level)
 	if err != nil {
-		logger.WithError(err).Fatal("could not create store")
+		return nil, fmt.Errorf("could not create store: %w", err)
 	}
 
 	pin := os.Getenv("ENP_PIN")
 	if pin == "" {
-		pin = prompt(logger, args, "PIN")
+		pin, err = promptErr(args, "PIN")
+		if err != nil {
+			return nil, fmt.Errorf("could not prompt for PIN: %w", err)
+		}
 	}
 	if len(pin) < pinMinLength {
-		logger.Fatal("PIN too short")
+		return nil, fmt.Errorf("PIN too short (minimum %d characters)", pinMinLength)
 	}
 
 	pepper := os.Getenv("ENP_PIN_PEPPER")
 
-	pinKdfIterCount, err := strconv.ParseInt(os.Getenv("ENP_PIN_ITER_COUNT"), 10, 32)
-	if err != nil {
-		pinKdfIterCount = pinDefaultKdfIterCount
+	pinKdfIterCount := int64(pinDefaultKdfIterCount)
+	if envIter := strings.TrimSpace(os.Getenv("ENP_PIN_ITER_COUNT")); envIter != "" {
+		parsed, perr := strconv.ParseInt(envIter, 10, 32)
+		if perr != nil || parsed < 10000 {
+			return nil, fmt.Errorf("invalid ENP_PIN_ITER_COUNT %q (must be integer >= 10000)", envIter)
+		}
+		pinKdfIterCount = parsed
 	}
 
 	if err := store.GeneratePassphrase(pin, pepper, int(pinKdfIterCount)); err != nil {
-		logger.WithError(err).Fatal("could not initialize store")
+		return nil, fmt.Errorf("could not initialize store: %w", err)
 	}
 
+	return store, nil
+}
+
+func initializeStore(logger *logrus.Logger, args *Args) *unlock.SecureStore {
+	store, err := initializeStoreErr(logger, args)
+	if err != nil {
+		logger.WithError(err).Fatal("could not initialize PIN store")
+	}
 	return store
 }
 
-func initializeBiometricStore(logger *logrus.Logger, args *Args) *unlock.BiometricStore {
+func initializeBiometricStoreErr(logger *logrus.Logger, args *Args) (*unlock.BiometricStore, error) {
 	vaultPath, _ := filepath.EvalSymlinks(*args.vaultPath)
 	if vaultPath == "" {
 		vaultPath = *args.vaultPath
 	}
 	store, err := unlock.NewBiometricStore(vaultPath, logger.Level)
 	if err != nil {
+		return nil, fmt.Errorf("could not create biometric store: %w", err)
+	}
+	return store, nil
+}
+
+func initializeBiometricStore(logger *logrus.Logger, args *Args) *unlock.BiometricStore {
+	store, err := initializeBiometricStoreErr(logger, args)
+	if err != nil {
 		logger.WithError(err).Fatal("could not create biometric store")
 	}
-
 	return store
 }
 
-func initializeKeyringStore(logger *logrus.Logger, args *Args) unlock.KeyringStore {
+func initializeKeyringStoreErr(logger *logrus.Logger, args *Args) (unlock.KeyringStore, error) {
 	vaultPath, _ := filepath.EvalSymlinks(*args.vaultPath)
 	if vaultPath == "" {
 		vaultPath = *args.vaultPath
 	}
 	store, err := unlock.NewKeyringStore(vaultPath, logger.Level)
+	if err != nil {
+		return nil, fmt.Errorf("could not create keyring store: %w", err)
+	}
+	return store, nil
+}
+
+func initializeKeyringStore(logger *logrus.Logger, args *Args) unlock.KeyringStore {
+	store, err := initializeKeyringStoreErr(logger, args)
 	if err != nil {
 		logger.WithError(err).Fatal("could not create keyring store")
 	}
@@ -893,8 +954,15 @@ func createEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	logger.Printf("Created entry: %s (UUID: %s)", entry.Title, uuid)
 }
 
+func effectiveWriteTypeFilter(args *Args) string {
+	if isFlagPassed("type") {
+		return *args.cardType
+	}
+	return ""
+}
+
 func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := pickUniqueEntry(vault, *args.cardType, args.filters, args)
+	card, err := pickUniqueEntry(vault, effectiveWriteTypeFilter(args), args.filters, args)
 	if err != nil {
 		logger.WithError(err).Fatal("could not find unique entry to edit")
 	}
@@ -936,7 +1004,7 @@ func editEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 func trashEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	card, err := pickUniqueEntry(vault, *args.cardType, args.filters, args)
+	card, err := pickUniqueEntry(vault, effectiveWriteTypeFilter(args), args.filters, args)
 	if err != nil {
 		logger.WithError(err).Fatal("could not find unique entry to trash")
 	}
@@ -959,7 +1027,7 @@ func restoreEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	// For restore, we need to look in trashed items
 	vault.FilterAnd = *args.and
 	vault.FilterExact = *args.exact
-	cards, err := vault.GetEntries(*args.cardType, args.filters)
+	cards, err := vault.GetEntries(effectiveWriteTypeFilter(args), args.filters)
 	if err != nil {
 		logger.WithError(err).Fatal("could not retrieve entries")
 	}
@@ -997,7 +1065,8 @@ func deleteEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	// For delete, we need to look in trashed items
 	vault.FilterAnd = *args.and
 	vault.FilterExact = *args.exact
-	cards, err := vault.GetEntries(*args.cardType, args.filters)
+	typeFilter := effectiveWriteTypeFilter(args)
+	cards, err := vault.GetEntries(typeFilter, args.filters)
 	if err != nil {
 		logger.WithError(err).Fatal("could not retrieve entries")
 	}
@@ -1018,7 +1087,7 @@ func deleteEntry(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 			logger.Fatal("no trashed entry found - use 'trash' first or --force to delete directly")
 		}
 		// With --force, allow deleting non-trashed entries
-		entry, err := vault.GetEntry(*args.cardType, args.filters, true)
+		entry, err := vault.GetEntry(typeFilter, args.filters, true)
 		if err != nil {
 			logger.WithError(err).Fatal("could not find entry to delete")
 		}
@@ -1102,7 +1171,7 @@ func main() {
 	if !isFlagPassed("sort") && args.cfg.Sort {
 		*args.sort = true
 	}
-	if !isFlagPassed("json") && strings.EqualFold(args.cfg.Output, "json") {
+	if !isFlagPassed("json") && !isFlagPassed("compact") && strings.EqualFold(args.cfg.Output, "json") {
 		*args.jsonOutput = true
 	}
 

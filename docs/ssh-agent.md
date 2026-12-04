@@ -10,7 +10,7 @@ For most users, run:
 enpass-cli ssh-setup
 ```
 
-The wizard discovers your vault (or uses `config.toml`), installs the platform auto-start service (`launchd` on macOS, `systemd --user` on Linux), exports your public keys to `~/.ssh/enpass/keys/`, generates `~/.ssh/enpass/config`, and adds `Include ~/.ssh/enpass/config` to `~/.ssh/config`.
+The wizard installs the platform auto-start service (`launchd` on macOS, `systemd --user` on Linux), initializes `~/.ssh/enpass/config` (if not already present), and adds a top-level `Include ~/.ssh/enpass/config` to `~/.ssh/config`. Afterward, run `enpass-cli ssh-sync-config` to export `.pub` keys and host bookmarks from your vault(s).
 
 ## Quick Start (Manual)
 
@@ -43,7 +43,7 @@ enpass-cli -vault=~/Documents/Enpass/Vaults/primary ssh-agent -tag=ssh -auto-loc
 enpass-cli ssh-agent
 ```
 
-On macOS and Linux, `ssh-agent` prints the `export SSH_AUTH_SOCK=...` line. On Windows, it listens on the standard Windows OpenSSH named pipe `\\.\pipe\openssh-ssh-agent` (stop/disable the built-in Windows `ssh-agent` service first: `Set-Service -Name ssh-agent -StartupType Disabled; Stop-Service ssh-agent`).
+On macOS and Linux, `ssh-agent` prints the `export SSH_AUTH_SOCK=...` line (defaulting to `~/Library/Caches/enpass-cli/agent.sock` on macOS and `$XDG_RUNTIME_DIR/enpass-cli/agent.sock` or `~/.enpass-cli/agent.sock` on Linux). On Windows, it listens on the standard Windows OpenSSH named pipe `\\.\pipe\openssh-ssh-agent` (stop/disable the built-in Windows `ssh-agent` service first: `Set-Service -Name ssh-agent -StartupType Disabled; Stop-Service ssh-agent`).
 
 ### 3. Sync SSH Config & Host Bookmarks (`ssh-sync-config`)
 
@@ -89,23 +89,27 @@ path = "~/Documents/Enpass/Vaults/work"
 keyfile = "~/work.keyfile"
 unlock = "keyring"
 
-# Keys are offered in the exact order listed here, with optional host bookmarks:
+# Keys are offered in the exact order listed here, with optional host bookmarks
+# (selectors: item, vault, tag, category; bookmarks: hosts, hostname, user, port):
 [[ssh-keys]]
 item = "GitHub Work"
 vault = "Work"
 hosts = ["github.com"]
+hostname = "github.com"
 user = "git"
+port = 22
 
 [[ssh-keys]]
 tag = "ssh"
 vault = "Personal"
+category = "login"
 ```
 
 Then run `enpass-cli ssh-agent` (or `enpass-cli -config=/path/to/config.toml ssh-agent`).
 
 ## Live Agent Control & Diagnostics
 
-Every running `enpass-cli ssh-agent` also opens a `0600` peer-UID-verified control socket (`<agent>.ctl` on Unix, `\\.\pipe\enpass-cli-ssh-agent-ctl` on Windows):
+Every running `enpass-cli ssh-agent` also opens a `0600` peer-UID-verified control socket (`<base>-ctl.sock` in the same directory as the agent socket on Unix, e.g. `agent-ctl.sock`, or `\\.\pipe\enpass-cli-agent-ctl` on Windows):
 
 ```shell
 # Show lock state, loaded keys, uptime, and last 20 signing requests (audit log)

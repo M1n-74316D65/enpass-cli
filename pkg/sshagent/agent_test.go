@@ -147,15 +147,19 @@ func TestVaultLoadAndServeAgent_EndToEnd(t *testing.T) {
 		t.Fatalf("expected 2 tagged keys, got %d", len(taggedKeys))
 	}
 
-	// Start agent over a real Unix socket.
-	sockDir := t.TempDir()
+	// Start agent over a real Unix socket (keep path under macOS 104-byte sun_path limit).
+	sockDir, err := os.MkdirTemp("/tmp", "ep-agent-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "agent.sock")
 
 	backend := NewEnpassAgent(keys, AgentOptions{
 		ApprovalMode:    ApprovalNever,
 		CachePublicKeys: true,
 		UnlockFunc: func() ([]LoadedKey, error) {
-			return keys, nil
+			return LoadKeysFromVault(roVault, LoadOptions{VaultName: "TestVault"})
 		},
 	})
 

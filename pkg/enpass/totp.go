@@ -21,17 +21,30 @@ import (
 // optional period/digits/algorithm parameters. Returns an error if the value
 // can't be parsed as a TOTP secret.
 func ComputeTOTP(value string, now time.Time) (string, error) {
+	code, _, _, err := ComputeTOTPWithPeriod(value, now)
+	return code, err
+}
+
+// ComputeTOTPWithPeriod returns the RFC 6238 TOTP code together with its period
+// (in seconds) and remaining seconds in the current window.
+func ComputeTOTPWithPeriod(value string, now time.Time) (code string, period int, remaining int, err error) {
+	unixSec := now.Unix()
+	if unixSec < 0 {
+		return "", 0, 0, fmt.Errorf("invalid timestamp before Unix epoch")
+	}
+
 	secret, period, digits, algo, err := parseTOTPValue(value)
 	if err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 
 	key, err := base32.StdEncoding.DecodeString(normalizeBase32(secret))
 	if err != nil {
-		return "", fmt.Errorf("invalid base32 secret: %w", err)
+		return "", 0, 0, fmt.Errorf("invalid base32 secret: %w", err)
 	}
+	defer clear(key)
 	if len(key) == 0 {
-		return "", fmt.Errorf("empty TOTP secret")
+		return "", 0, 0, fmt.Errorf("empty TOTP secret")
 	}
 
 	var newHash func() hash.Hash
@@ -43,10 +56,10 @@ func ComputeTOTP(value string, now time.Time) (string, error) {
 	case "SHA512":
 		newHash = sha512.New
 	default:
-		return "", fmt.Errorf("unsupported TOTP algorithm: %s", algo)
+		return "", 0, 0, fmt.Errorf("unsupported TOTP algorithm: %s", algo)
 	}
 
-	counter := uint64(now.Unix()) / uint64(period)
+	counter := uint64(unixSec) / uint64(period)
 	buf := make([]byte, 8)
 	binary.BigEndian.PutUint64(buf, counter)
 
@@ -55,7 +68,7 @@ func ComputeTOTP(value string, now time.Time) (string, error) {
 	sum := mac.Sum(nil)
 
 	offset := sum[len(sum)-1] & 0x0f
-	code := (uint32(sum[offset]&0x7f) << 24) |
+	rawCode := (uint32(sum[offset]&0x7f) << 24) |
 		(uint32(sum[offset+1]) << 16) |
 		(uint32(sum[offset+2]) << 8) |
 		uint32(sum[offset+3])
@@ -64,7 +77,8 @@ func ComputeTOTP(value string, now time.Time) (string, error) {
 	for i := 0; i < digits; i++ {
 		mod *= 10
 	}
-	return fmt.Sprintf("%0*d", digits, code%mod), nil
+	rem := period - int(unixSec%int64(period))
+	return fmt.Sprintf("%0*d", digits, rawCode%mod), period, rem, nil
 }
 
 func parseTOTPValue(value string) (secret string, period, digits int, algo string, err error) {
@@ -83,20 +97,27 @@ func parseTOTPValue(value string) (secret string, period, digits int, algo strin
 	if perr != nil {
 		return "", 0, 0, "", fmt.Errorf("invalid otpauth URI: %w", perr)
 	}
+	if !strings.EqualFold(u.Host, "totp") {
+		return "", 0, 0, "", fmt.Errorf("unsupported otpauth type %q (expected totp)", u.Host)
+	}
 	q := u.Query()
 	secret = q.Get("secret")
 	if secret == "" {
 		return "", 0, 0, "", fmt.Errorf("otpauth URI has no secret")
 	}
 	if p := q.Get("period"); p != "" {
-		if n, perr := strconv.Atoi(p); perr == nil && n > 0 {
-			period = n
+		n, perr := strconv.Atoi(p)
+		if perr != nil || n < 1 || n > 3600 {
+			return "", 0, 0, "", fmt.Errorf("invalid otpauth period %q (must be 1..3600)", p)
 		}
+		period = n
 	}
 	if d := q.Get("digits"); d != "" {
-		if n, perr := strconv.Atoi(d); perr == nil && n > 0 {
-			digits = n
+		n, perr := strconv.Atoi(d)
+		if perr != nil || n < 1 || n > 9 {
+			return "", 0, 0, "", fmt.Errorf("invalid otpauth digits %q (must be 1..9)", d)
 		}
+		digits = n
 	}
 	if a := q.Get("algorithm"); a != "" {
 		algo = a

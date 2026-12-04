@@ -91,10 +91,61 @@ func TestResolver_RenderTemplate_And_MaskingWriter(t *testing.T) {
 	var masked bytes.Buffer
 	mw := NewMaskingWriter(&masked, secrets)
 	_, _ = mw.Write([]byte("Connecting with super-secret-db-password now\n"))
+	_ = mw.Flush()
 	if strings.Contains(masked.String(), "super-secret-db-password") {
 		t.Fatalf("MaskingWriter leaked secret: %q", masked.String())
 	}
 	if !strings.Contains(masked.String(), maskedPlaceholder) {
 		t.Fatalf("MaskingWriter missing placeholder: %q", masked.String())
+	}
+}
+
+func TestMaskingWriter_ChunkBoundariesOverlapsAndPlaceholder(t *testing.T) {
+	var out bytes.Buffer
+	mw := NewMaskingWriter(&out, []string{
+		"secret",
+		"secret12345",
+		"enpass", // substring of "<concealed by enpass-cli>"
+	})
+
+	// Feed 1 byte at a time across chunk boundaries, including both overlapping
+	// secrets and literal text containing "enpass" adjacent to normal words.
+	input := "prefix secret12345 middle secret tail-safe"
+	for i := 0; i < len(input); i++ {
+		if _, err := mw.Write([]byte{input[i]}); err != nil {
+			t.Fatalf("Write byte %d: %v", i, err)
+		}
+	}
+	if err := mw.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	want := "prefix <concealed by enpass-cli> middle <concealed by enpass-cli> tail-safe"
+	if out.String() != want {
+		t.Fatalf("MaskingWriter output:\n got: %q\nwant: %q", out.String(), want)
+	}
+}
+
+func TestParseEnvFile_LargeLineTabExportAndQuotes(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	bigVal := strings.Repeat("x", 80*1024)
+	content := "export\tCERT=" + bigVal + "\nDOUBLE=\"line1\\nline2\\\"q\\\"\"\n"
+	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := ParseEnvFile(envPath)
+	if err != nil {
+		t.Fatalf("ParseEnvFile: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries, got %d", len(entries))
+	}
+	if entries[0].Key != "CERT" || entries[0].Value != bigVal {
+		t.Fatalf("unexpected first entry: key=%q len=%d", entries[0].Key, len(entries[0].Value))
+	}
+	if entries[1].Key != "DOUBLE" || entries[1].Value != "line1\nline2\"q\"" {
+		t.Fatalf("unexpected double-quoted entry: %+v", entries[1])
 	}
 }

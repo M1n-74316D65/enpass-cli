@@ -163,8 +163,11 @@ func (c *Config) AutoLockDuration() (time.Duration, error) {
 		return 0, nil
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid auto_lock duration %q: %w", c.AutoLock, err)
+	if err != nil || d < 0 {
+		if err != nil {
+			return 0, fmt.Errorf("invalid auto_lock duration %q: %w", c.AutoLock, err)
+		}
+		return 0, fmt.Errorf("invalid auto_lock duration %q: must be non-negative", c.AutoLock)
 	}
 	return d, nil
 }
@@ -176,8 +179,11 @@ func (c *Config) ApprovalTTLDuration() (time.Duration, error) {
 		return 0, nil
 	}
 	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid approval_ttl duration %q: %w", c.ApprovalTTL, err)
+	if err != nil || d < 0 {
+		if err != nil {
+			return 0, fmt.Errorf("invalid approval_ttl duration %q: %w", c.ApprovalTTL, err)
+		}
+		return 0, fmt.Errorf("invalid approval_ttl duration %q: must be non-negative", c.ApprovalTTL)
 	}
 	return d, nil
 }

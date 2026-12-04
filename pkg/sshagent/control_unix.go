@@ -36,13 +36,13 @@ func startControlListener(ctx context.Context, backend *EnpassAgent, agentSocket
 	}()
 	return func() {
 		_ = ln.Close()
-		_ = os.Remove(ctlPath)
 	}, nil
 }
 
 func verifyControlPeer(c net.Conn) bool {
 	myUID := uint32(os.Getuid())
-	if peer, err := inspectUnixPeer(c); err == nil && peer.Verified && peer.UID != myUID {
+	peer, err := inspectUnixPeer(c)
+	if err != nil || !peer.Verified || peer.UID != myUID {
 		return false
 	}
 	return true

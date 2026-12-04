@@ -4,23 +4,21 @@ package unlock
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 )
 
-const linuxKeyringService = "enpass-cli"
-
-// KeyringStore abstracts OS-native secret storage for derived Enpass DB keys.
-type KeyringStore interface {
-	Read() ([]byte, error)
-	Write([]byte) error
-	Clean() error
-}
+const (
+	linuxKeyringService = "enpass-cli"
+	linuxKeyringTimeout = 30 * time.Second
+)
 
 type linuxKeyringStore struct {
 	logger              logrus.Logger
@@ -48,11 +46,21 @@ func NewKeyringStore(account string, logLevel logrus.Level) (KeyringStore, error
 }
 
 func (s *linuxKeyringStore) Read() ([]byte, error) {
-	cmd := exec.Command(s.secretToolPath, "lookup", "service", linuxKeyringService, "vault", s.account)
+	ctx, cancel := context.WithTimeout(context.Background(), linuxKeyringTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, s.secretToolPath, "lookup", "--", "service", linuxKeyringService, "vault", s.account)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	out, err := cmd.Output()
+	defer clear(out)
 	if err != nil {
-		// secret-tool exits 1 when item is not yet stored.
-		return nil, nil
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {
+			// secret-tool exits 1 with empty stderr when item is not yet stored.
+			return nil, nil
+		}
+		return nil, fmt.Errorf("secret-tool lookup failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 	hexStr := strings.TrimSpace(string(out))
 	if hexStr == "" {
@@ -73,13 +81,20 @@ func (s *linuxKeyringStore) Write(dbKey []byte) error {
 	if len(dbKey) == 0 {
 		return errors.New("empty database key")
 	}
-	cmd := exec.Command(
+	ctx, cancel := context.WithTimeout(context.Background(), linuxKeyringTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(
+		ctx,
 		s.secretToolPath, "store",
 		"--label=enpass-cli vault key ("+s.account+")",
+		"--",
 		"service", linuxKeyringService,
 		"vault", s.account,
 	)
-	cmd.Stdin = bytes.NewBufferString(hex.EncodeToString(dbKey))
+	hexBuf := []byte(hex.EncodeToString(dbKey))
+	defer clear(hexBuf)
+	cmd.Stdin = bytes.NewReader(hexBuf)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("secret-tool store failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -88,7 +103,16 @@ func (s *linuxKeyringStore) Write(dbKey []byte) error {
 
 func (s *linuxKeyringStore) Clean() error {
 	s.wasReadSuccessfully = false
-	cmd := exec.Command(s.secretToolPath, "clear", "service", linuxKeyringService, "vault", s.account)
-	_ = cmd.Run()
+	ctx, cancel := context.WithTimeout(context.Background(), linuxKeyringTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, s.secretToolPath, "clear", "--", "service", linuxKeyringService, "vault", s.account)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(string(out)) == "" {
+			return nil
+		}
+		return fmt.Errorf("secret-tool clear failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
 	return nil
 }

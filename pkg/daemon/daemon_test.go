@@ -3,8 +3,11 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -14,8 +17,18 @@ func TestSessionDaemon_Put_Get_Status_Lock_TTL(t *testing.T) {
 		t.Skip("unix socket test")
 	}
 
-	sock := filepath.Join(t.TempDir(), "session.sock")
+	sockDir, err := os.MkdirTemp("/tmp", "ep-daemon-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "session.sock")
+
+	var fakeNow atomic.Int64
+	fakeNow.Store(time.Now().UnixNano())
+
 	srv := NewServer()
+	srv.now = func() time.Time { return time.Unix(0, fakeNow.Load()) }
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -59,13 +72,26 @@ func TestSessionDaemon_Put_Get_Status_Lock_TTL(t *testing.T) {
 		t.Fatal("expected key to be wiped after Lock")
 	}
 
-	// Short TTL auto-expiry check
-	if err := client.PutDBKey(vaultDir, dbKey, 1*time.Second); err != nil {
-		t.Fatalf("PutDBKey short TTL: %v", err)
+	// Sub-second positive TTL must round up to 1s (never infinite) and expire deterministically.
+	if err := client.PutDBKey(vaultDir, dbKey, 500*time.Millisecond); err != nil {
+		t.Fatalf("PutDBKey sub-second TTL: %v", err)
 	}
-	time.Sleep(1150 * time.Millisecond)
+	fakeNow.Add(int64(2 * time.Second))
 	if _, ok := client.GetDBKey(vaultDir); ok {
-		t.Fatal("expected key to expire after TTL")
+		t.Fatal("expected key with sub-second TTL to expire")
+	}
+
+	// Negative TTL must be rejected by client and server.
+	if err := client.PutDBKey(vaultDir, dbKey, -5*time.Second); err == nil {
+		t.Fatal("expected client PutDBKey with negative TTL to fail")
+	}
+	if resp, err := client.call(Request{Action: "put", VaultPath: vaultDir, DBKeyHex: "abcd", TTLSec: -1}); err != nil || resp.OK {
+		t.Fatalf("expected server to reject negative TTL, got resp=%+v err=%v", resp, err)
+	}
+
+	// Oversized DBKeyHex must be rejected.
+	if resp, err := client.call(Request{Action: "put", VaultPath: vaultDir, DBKeyHex: strings.Repeat("aa", 300)}); err != nil || resp.OK {
+		t.Fatalf("expected server to reject oversized db_key_hex, got resp=%+v err=%v", resp, err)
 	}
 
 	if err := client.Stop(); err != nil {
@@ -78,5 +104,26 @@ func TestSessionDaemon_Put_Get_Status_Lock_TTL(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for daemon shutdown")
+	}
+}
+
+func TestListenSession_RefusesNonSocketFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "ep-nonsock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	target := filepath.Join(sockDir, "regular.file")
+	if err := os.WriteFile(target, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := listenSession(target); err == nil {
+		t.Fatal("expected listenSession to refuse removing regular file")
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "keep-me" {
+		t.Fatalf("regular file was modified or deleted: err=%v data=%q", err, string(data))
 	}
 }

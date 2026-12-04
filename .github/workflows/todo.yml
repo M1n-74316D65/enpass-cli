@@ -3,12 +3,17 @@ on:
   push:
     branches:
       - master
+
+permissions:
+  issues: write
+  contents: read
+
 jobs:
   todo:
     runs-on: ubuntu-latest
     steps:
     -
-      uses: actions/checkout@v2
+      uses: actions/checkout@v4
     -
       name: Check Todos
       uses: ribtoks/tdg-github-action@v0.4.5-beta

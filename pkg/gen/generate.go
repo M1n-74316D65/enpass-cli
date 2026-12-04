@@ -55,7 +55,10 @@ func DefaultPassphraseOptions() PassphraseOptions {
 // Password generates a cryptographically random password guaranteeing at least
 // one character from each enabled character class.
 func Password(opts PasswordOptions) (string, error) {
-	if opts.Length <= 0 {
+	if opts.Length < 0 {
+		return "", errors.New("password length must be non-negative")
+	}
+	if opts.Length == 0 {
 		opts.Length = 24
 	}
 	if !opts.Upper && !opts.Lower && !opts.Digits && !opts.Symbols {
@@ -135,7 +138,10 @@ func Password(opts PasswordOptions) (string, error) {
 
 // Passphrase generates a cryptographically random Diceware-style passphrase.
 func Passphrase(opts PassphraseOptions) (string, error) {
-	if opts.Words <= 0 {
+	if opts.Words < 0 {
+		return "", errors.New("passphrase word count must be non-negative")
+	}
+	if opts.Words == 0 {
 		opts.Words = 5
 	}
 	if opts.Separator == "" {

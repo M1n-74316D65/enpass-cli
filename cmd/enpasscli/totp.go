@@ -23,24 +23,42 @@ func runClearClipboardCommand(logger *logrus.Logger, args *Args) {
 	if err := fs.Parse(args.filters); err != nil {
 		return
 	}
-	if *hash == "" || *delay <= 0 {
+	if *delay <= 0 {
 		return
+	}
+	var saltHex, macHex string
+	if *hash == "" {
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && strings.TrimSpace(line) == "" {
+			return
+		}
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return
+		}
+		saltHex, macHex = parts[0], parts[1]
 	}
 	clipboard.Primary = *primary
 	time.Sleep(*delay)
-	_, _ = clipboard.ClearIfMatches(*hash)
+	if *hash != "" {
+		_, _ = clipboard.ClearIfMatches(*hash)
+	} else {
+		_, _ = clipboard.ClearIfMatchesSalted(saltHex, macHex)
+	}
 	_ = logger
 }
 
-func resolveClipboardClearDuration(args *Args) time.Duration {
+func resolveClipboardClearDuration(logger *logrus.Logger, args *Args) time.Duration {
 	if args.clearAfter != nil && *args.clearAfter != "" {
 		s := strings.TrimSpace(strings.ToLower(*args.clearAfter))
 		if s == "0" || s == "never" || s == "none" || s == "false" {
 			return 0
 		}
-		if d, err := time.ParseDuration(s); err == nil {
-			return d
+		d, err := time.ParseDuration(s)
+		if err != nil || d < 0 {
+			logger.Fatalf("invalid -clear duration %q", *args.clearAfter)
 		}
+		return d
 	}
 	if args.cfg != nil {
 		if d, err := args.cfg.ClipboardClearDuration(); err == nil {
@@ -64,7 +82,7 @@ func copySecretWithAutoClear(logger *logrus.Logger, args *Args, secret string, s
 	if err != nil {
 		logger.WithError(err).Fatal("could not copy value to clipboard")
 	}
-	clearAfter := resolveClipboardClearDuration(args)
+	clearAfter := resolveClipboardClearDuration(logger, args)
 	if sensitive && clearAfter > 0 {
 		if err := clipboard.ScheduleClear(secret, clearAfter); err != nil {
 			logger.WithError(err).Debug("could not schedule clipboard auto-clear")
@@ -78,7 +96,7 @@ func runTOTPCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 	fs := flag.NewFlagSet(cmdTOTP, flag.ExitOnError)
 	copyFlag := fs.Bool("copy", false, "Copy TOTP code to clipboard instead of printing.")
 	watchFlag := fs.Bool("watch", false, "Live-refresh TOTP code with countdown bar until Ctrl+C.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse totp flags")
 	}
 	filters := fs.Args()
@@ -119,12 +137,16 @@ func runTOTPCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		defer ticker.Stop()
 
 		render := func(now time.Time) {
-			code, err := enpass.ComputeTOTP(secret, now)
+			code, period, rem, err := enpass.ComputeTOTPWithPeriod(secret, now)
 			if err != nil {
 				logger.WithError(err).Fatal("could not compute TOTP code")
 			}
-			rem := 30 - int(now.Unix()%30)
-			filled := rem * 10 / 30
+			filled := rem * 10 / period
+			if filled < 0 {
+				filled = 0
+			} else if filled > 10 {
+				filled = 10
+			}
 			bar := strings.Repeat("#", filled) + strings.Repeat("-", 10-filled)
 			fmt.Printf("\r%s  %s  [%s] %2ds ", entry.Title, code, bar, rem)
 		}
@@ -193,8 +215,13 @@ func copyEntryUpgraded(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 			if totpSecret == "" {
 				return
 			}
+			if *args.nonInteractive {
+				logger.Fatal("-chain cannot wait for Enter in -nonInteractive mode")
+			}
 			fmt.Fprintf(os.Stderr, "Password copied for %q. Press Enter to copy TOTP code... ", entry.Title)
-			_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
+			if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+				logger.WithError(err).Fatal("aborted before copying TOTP code")
+			}
 			code, err := enpass.ComputeTOTP(totpSecret, time.Now())
 			if err != nil {
 				logger.WithError(err).Fatal("could not compute TOTP code")
@@ -206,7 +233,7 @@ func copyEntryUpgraded(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		// Copy specific field (-field=username|email|totp|<label>|notes)
 		want := strings.TrimSpace(*args.field)
 		if strings.EqualFold(want, "notes") || strings.EqualFold(want, "note") {
-			copySecretWithAutoClear(logger, args, entry.Note, false)
+			copySecretWithAutoClear(logger, args, entry.Note, true)
 			return
 		}
 		var match *enpass.Card

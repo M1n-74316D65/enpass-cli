@@ -77,14 +77,17 @@ func Run(entries []Entry, opts Options) error {
 			return
 		}
 		if sensitive && opts.ClipboardClear > 0 {
-			_ = clipboard.ScheduleClear(value, opts.ClipboardClear)
+			if err := clipboard.ScheduleClear(value, opts.ClipboardClear); err != nil {
+				setStatus(fmt.Sprintf("[yellow]Copied %s (auto-clear unavailable: %s)[-]", tview.Escape(label), tview.Escape(err.Error())))
+				return
+			}
 			mu.Lock()
 			clearDeadline = time.Now().Add(opts.ClipboardClear)
 			clearTargetMsg = fmt.Sprintf("Copied %s", label)
 			mu.Unlock()
-			setStatus(fmt.Sprintf("[green]Copied %s (auto-clearing in %ds)[-]", label, int(opts.ClipboardClear.Seconds())))
+			setStatus(fmt.Sprintf("[green]Copied %s (auto-clearing in %ds)[-]", tview.Escape(label), int(opts.ClipboardClear.Seconds())))
 		} else {
-			setStatus(fmt.Sprintf("[green]Copied %s[-]", label))
+			setStatus(fmt.Sprintf("[green]Copied %s[-]", tview.Escape(label)))
 		}
 	}
 
@@ -130,9 +133,9 @@ func Run(entries []Entry, opts Options) error {
 			if e.SSHPublicKey() != "" {
 				badges = append(badges, "SSH")
 			}
-			table.SetCell(i+1, 0, tview.NewTableCell(e.Title))
-			table.SetCell(i+1, 1, tview.NewTableCell(e.Subtitle).SetTextColor(tcell.ColorGray))
-			table.SetCell(i+1, 2, tview.NewTableCell(strings.Join(badges, " ")).SetTextColor(tcell.ColorTeal))
+			table.SetCell(i+1, 0, tview.NewTableCell(tview.Escape(e.Title)))
+			table.SetCell(i+1, 1, tview.NewTableCell(tview.Escape(e.Subtitle)).SetTextColor(tcell.ColorGray))
+			table.SetCell(i+1, 2, tview.NewTableCell(tview.Escape(strings.Join(badges, " "))).SetTextColor(tcell.ColorTeal))
 		}
 
 		table.SetTitle(fmt.Sprintf(" Entries (%d) ", len(filtered)))
@@ -226,7 +229,7 @@ func Run(entries []Entry, opts Options) error {
 					if code, err := enpass.ComputeTOTP(sec, time.Now()); err == nil {
 						copySecret("TOTP for "+cur.Title, code, true)
 					} else {
-						setStatus(fmt.Sprintf("[red]TOTP error: %v[-]", err))
+						setStatus(fmt.Sprintf("[red]TOTP error: %s[-]", tview.Escape(err.Error())))
 					}
 				} else {
 					setStatus("[yellow]No TOTP field in this entry[-]")
@@ -241,7 +244,7 @@ func Run(entries []Entry, opts Options) error {
 		case 'd':
 			if cur != nil && opts.OnTrash != nil {
 				if err := opts.OnTrash(cur.UUID); err != nil {
-					setStatus(fmt.Sprintf("[red]Trash failed: %v[-]", err))
+					setStatus(fmt.Sprintf("[red]Trash failed: %s[-]", tview.Escape(err.Error())))
 				} else {
 					for i := range entries {
 						if entries[i].UUID == cur.UUID {
@@ -249,7 +252,7 @@ func Run(entries []Entry, opts Options) error {
 							break
 						}
 					}
-					setStatus(fmt.Sprintf("[yellow]Moved %q to trash[-]", cur.Title))
+					setStatus(fmt.Sprintf("[yellow]Moved %s to trash[-]", tview.Escape(fmt.Sprintf("%q", cur.Title))))
 					renderTable(searchInput.GetText())
 				}
 			}
@@ -290,7 +293,7 @@ func Run(entries []Entry, opts Options) error {
 					if !dl.IsZero() {
 						rem := int(time.Until(dl).Seconds())
 						if rem > 0 {
-							statusBar.SetText(fmt.Sprintf(" [green]%s (clearing clipboard in %ds)[-]", msg, rem))
+							statusBar.SetText(fmt.Sprintf(" [green]%s (clearing clipboard in %ds)[-]", tview.Escape(msg), rem))
 						} else {
 							mu.Lock()
 							clearDeadline = time.Time{}
@@ -336,10 +339,14 @@ func FormatEntryDetail(e Entry, reveal bool, now time.Time) string {
 			continue
 		}
 		if f.Type == "totp" {
-			code, err := enpass.ComputeTOTP(f.Value, now)
-			if err == nil {
-				rem := 30 - int(now.Unix()%30)
-				filled := rem * 10 / 30
+			code, period, rem, err := enpass.ComputeTOTPWithPeriod(f.Value, now)
+			if err == nil && period > 0 {
+				filled := rem * 10 / period
+				if filled < 0 {
+					filled = 0
+				} else if filled > 10 {
+					filled = 10
+				}
 				bar := strings.Repeat("#", filled) + strings.Repeat("-", 10-filled)
 				fmt.Fprintf(&b, "  [aqua]%s:[-] [green::b]%s[-::-]  [%s] %2ds\n", tview.Escape(name), code, bar, rem)
 			} else {
@@ -357,7 +364,11 @@ func FormatEntryDetail(e Entry, reveal bool, now time.Time) string {
 
 	if strings.TrimSpace(e.Note) != "" {
 		b.WriteString("\n[yellow::b]Notes[-::-]\n")
-		b.WriteString("  " + tview.Escape(e.Note) + "\n")
+		noteText := e.Note
+		if !reveal {
+			noteText = "••••••••••••"
+		}
+		b.WriteString("  " + tview.Escape(noteText) + "\n")
 	}
 
 	return b.String()

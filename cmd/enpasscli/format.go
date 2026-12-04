@@ -4,12 +4,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/sirupsen/logrus"
 	"golang.org/x/term"
 )
+
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+
+func sanitizeCell(s string) string {
+	s = ansiEscapeRe.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\t' || r == '\r' || r == '\n' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
 
 func useTableOutput(args *Args) bool {
 	if *args.compact {
@@ -84,7 +104,7 @@ func outputTable(logger *logrus.Logger, entries []entryView, args *Args, include
 			fmt.Fprintln(w, "TITLE\tLOGIN\tCATEGORY\tPASSWORD")
 		}
 		for _, r := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", r.Title, r.Login, r.Category, r.Password)
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", sanitizeCell(r.Title), sanitizeCell(r.Login), sanitizeCell(r.Category), sanitizeCell(r.Password))
 		}
 	} else {
 		if isTTY {
@@ -93,7 +113,7 @@ func outputTable(logger *logrus.Logger, entries []entryView, args *Args, include
 			fmt.Fprintln(w, "TITLE\tLOGIN\tCATEGORY")
 		}
 		for _, r := range rows {
-			fmt.Fprintf(w, "%s\t%s\t%s\n", r.Title, r.Login, r.Category)
+			fmt.Fprintf(w, "%s\t%s\t%s\n", sanitizeCell(r.Title), sanitizeCell(r.Login), sanitizeCell(r.Category))
 		}
 	}
 	_ = w.Flush()

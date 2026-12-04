@@ -22,7 +22,8 @@ type PolicyEngine struct {
 
 	cacheMu  sync.Mutex
 	cache    map[approvalCacheKey]time.Time // zero time.Time means no TTL expiry
-	promptMu sync.Mutex                     // serializes interactive prompts
+	clearGen uint64
+	promptMu sync.Mutex // serializes interactive prompts
 }
 
 // NewPolicyEngine creates a PolicyEngine with the given mode, TTL, and prompter.
@@ -70,12 +71,16 @@ func (p *PolicyEngine) Authorize(req ApprovalRequest) error {
 		return nil
 	}
 
+	p.cacheMu.Lock()
+	gen := p.clearGen
+	p.cacheMu.Unlock()
+
 	if err := p.prompter.Approve(req); err != nil {
 		return err
 	}
 
 	if cacheable {
-		p.recordApproval(cacheKey)
+		p.recordApproval(cacheKey, gen)
 	}
 	return nil
 }
@@ -84,6 +89,7 @@ func (p *PolicyEngine) Authorize(req ApprovalRequest) error {
 func (p *PolicyEngine) Clear() {
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
+	p.clearGen++
 	clear(p.cache)
 }
 
@@ -94,16 +100,24 @@ func (p *PolicyEngine) cacheKeyFor(req ApprovalRequest) (approvalCacheKey, bool)
 	case ApprovalOnce:
 		return approvalCacheKey{fingerprint: req.Key.Fingerprint, scope: "*"}, true
 	case ApprovalPerApp:
-		scope := fmt.Sprintf("app:%s:%d", req.Peer.AppName, req.Peer.AppStartTime)
-		if req.Peer.AppName == "" {
-			if req.Peer.PID > 0 {
-				scope = fmt.Sprintf("pid:%d:%d", req.Peer.PID, req.Peer.StartTime)
-			} else {
-				// Cannot identify caller; do not cache.
-				return approvalCacheKey{}, false
+		if req.Peer.AppName != "" && req.Peer.AppStartTime != 0 {
+			appID := req.Peer.AppPath
+			if appID == "" {
+				appID = req.Peer.AppName
 			}
+			return approvalCacheKey{
+				fingerprint: req.Key.Fingerprint,
+				scope:       fmt.Sprintf("app:%s:%d", appID, req.Peer.AppStartTime),
+			}, true
 		}
-		return approvalCacheKey{fingerprint: req.Key.Fingerprint, scope: scope}, true
+		if req.Peer.PID > 0 && req.Peer.StartTime != 0 {
+			return approvalCacheKey{
+				fingerprint: req.Key.Fingerprint,
+				scope:       fmt.Sprintf("pid:%d:%d", req.Peer.PID, req.Peer.StartTime),
+			}, true
+		}
+		// Cannot reliably identify caller with non-zero start time; do not cache.
+		return approvalCacheKey{}, false
 	default:
 		return approvalCacheKey{}, false
 	}
@@ -124,13 +138,26 @@ func (p *PolicyEngine) isApproved(key approvalCacheKey) bool {
 	return true
 }
 
-func (p *PolicyEngine) recordApproval(key approvalCacheKey) {
+func (p *PolicyEngine) recordApproval(key approvalCacheKey, gen uint64) {
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
 
+	if p.clearGen != gen {
+		return
+	}
+
+	now := p.now()
+	if p.ttl > 0 {
+		for k, exp := range p.cache {
+			if !exp.IsZero() && now.After(exp) {
+				delete(p.cache, k)
+			}
+		}
+	}
+
 	var expiry time.Time
 	if p.ttl > 0 {
-		expiry = p.now().Add(p.ttl)
+		expiry = now.Add(p.ttl)
 	}
 	p.cache[key] = expiry
 }

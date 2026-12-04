@@ -13,6 +13,7 @@ builds:
     goarch:
       - amd64
     env:
+      - CGO_ENABLED=1
       - CC=x86_64-linux-gnu-gcc
       - CXX=x86_64-linux-gnu-g++
     ldflags:
@@ -25,21 +26,35 @@ builds:
     goarch:
       - arm64
     env:
+      - CGO_ENABLED=1
       - CC=aarch64-linux-gnu-gcc
       - CXX=aarch64-linux-gnu-g++
     ldflags:
       - -s -w -X main.version={{.Version}}
-  - id: darwin
+  - id: darwin-amd64
     main: ./cmd/enpasscli
     binary: enpasscli
     goos:
       - darwin
     goarch:
       - amd64
-      - arm64
     env:
+      - CGO_ENABLED=1
       - CC=o64-clang
       - CXX=o64-clang++
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+  - id: darwin-arm64
+    main: ./cmd/enpasscli
+    binary: enpasscli
+    goos:
+      - darwin
+    goarch:
+      - arm64
+    env:
+      - CGO_ENABLED=1
+      - CC=oa64-clang
+      - CXX=oa64-clang++
     ldflags:
       - -s -w -X main.version={{.Version}}
   - id: linux-armhf
@@ -52,6 +67,7 @@ builds:
     goarm:
       - 7
     env:
+      - CGO_ENABLED=1
       - CC=arm-linux-gnueabihf-gcc
       - CXX=arm-linux-gnueabihf-g++
     ldflags:
@@ -64,6 +80,7 @@ builds:
     goarch:
       - amd64
     env:
+      - CGO_ENABLED=1
       - CC=x86_64-w64-mingw32-gcc
       - CXX=x86_64-w64-mingw32-g++
     ldflags:
@@ -76,6 +93,7 @@ builds:
     goarch:
       - arm64
     env:
+      - CGO_ENABLED=1
       - CC=/llvm-mingw/bin/aarch64-w64-mingw32-gcc
       - CXX=/llvm-mingw/bin/aarch64-w64-mingw32-g++
     ldflags:

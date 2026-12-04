@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/hazcod/enpass-cli/pkg/daemon"
 )
 
 func TestNormalizeCLIArgs(t *testing.T) {
@@ -118,7 +120,8 @@ func TestV2QoL_EndToEnd(t *testing.T) {
 	copyVaultDir(t, filepath.Join("..", "..", "test"), vaultDir)
 
 	cfgPath := filepath.Join(tmp, "config.toml")
-	sessionSock := filepath.Join(tmp, "session.sock")
+	sockDir := shortSocketTempDir(t)
+	sessionSock := filepath.Join(sockDir, "session.sock")
 
 	envNoPW := baseEnvWithoutMasterPW(homeDir, sessionSock)
 	envWithPW := append(append([]string(nil), envNoPW...), "MASTERPW="+integrationVaultPassword)
@@ -272,6 +275,7 @@ func TestV2QoL_EndToEnd(t *testing.T) {
 		t.Run("SessionDaemonUnlockStatusAndLock", func(t *testing.T) {
 			t.Cleanup(func() {
 				_, _, _ = runCLIWithEnv(t, bin, envNoPW, "-config="+cfgPath, "lock")
+				_ = daemon.NewClient(sessionSock).Stop()
 			})
 
 			out, stderr, err := runCLIWithEnv(t, bin, envWithPW,
@@ -335,7 +339,7 @@ func TestV2QoL_EndToEnd(t *testing.T) {
 				t.Fatalf("ssh-keygen failed: %v\nstderr:\n%s", err, stderr)
 			}
 
-			agentSock := filepath.Join(tmp, "agent.sock")
+			agentSock := filepath.Join(sockDir, "agent.sock")
 			sshDir := filepath.Join(homeDir, ".ssh")
 
 			// Sync SSH config & public keys.
@@ -363,7 +367,7 @@ func TestV2QoL_EndToEnd(t *testing.T) {
 				"-config="+cfgPath, "ssh-agent", "-socket="+agentSock, "-approval=never",
 			)
 			agentCmd.Env = envWithPW
-			var agentBuf bytes.Buffer
+			var agentBuf syncBuffer
 			agentCmd.Stdout = &agentBuf
 			agentCmd.Stderr = &agentBuf
 			if err := agentCmd.Start(); err != nil {
@@ -386,6 +390,8 @@ func TestV2QoL_EndToEnd(t *testing.T) {
 				time.Sleep(100 * time.Millisecond)
 			}
 			if !ctlReady {
+				cancel()
+				_ = agentCmd.Wait()
 				t.Fatalf("ssh-agent control socket did not become ready; agent logs:\n%s", agentBuf.String())
 			}
 

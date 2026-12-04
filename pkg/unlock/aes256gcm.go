@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"errors"
 
 	"golang.org/x/crypto/pbkdf2"
 )
@@ -14,6 +15,7 @@ import (
 const (
 	bytesIV         = 12
 	bytesSalt       = 16
+	bytesGCMTag     = 16
 	minKdfIterCount = 10000
 )
 
@@ -49,6 +51,7 @@ func encrypt(passphrase []byte, plaintext []byte, kdfIterCount int) ([]byte, err
 		return nil, err
 	}
 	key := deriveKey(passphrase, salt, kdfIterCount)
+	defer clear(key)
 	aesgcm, err := createCipherGCM(key)
 	if err != nil {
 		return nil, err
@@ -64,11 +67,15 @@ func encrypt(passphrase []byte, plaintext []byte, kdfIterCount int) ([]byte, err
 }
 
 func decrypt(passphrase []byte, data []byte, kdfIterCount int) ([]byte, error) {
+	if len(data) < bytesIV+bytesSalt+bytesGCMTag {
+		return nil, errors.New("corrupted or truncated encrypted store data")
+	}
 	saltIdx := len(data) - bytesSalt
 	iv := data[:bytesIV]
 	ciphertext := data[bytesIV:saltIdx]
 	salt := data[saltIdx:]
 	key := deriveKey(passphrase, salt, kdfIterCount)
+	defer clear(key)
 	aesgcm, err := createCipherGCM(key)
 	if err != nil {
 		return nil, err

@@ -17,24 +17,30 @@ import (
 
 func copyTestVault(t *testing.T) string {
 	t.Helper()
-	tmpDir, err := os.MkdirTemp("", "enpass-test-*")
-	if err != nil {
-		t.Fatalf("could not create temp dir: %v", err)
-	}
+	tmpDir := t.TempDir()
 
 	// Copy vault files
-	srcDB, _ := os.ReadFile("../../test/vault.enpassdb")
-	srcJSON, _ := os.ReadFile("../../test/vault.json")
+	srcDB, err := os.ReadFile("../../test/vault.enpassdb")
+	if err != nil {
+		t.Fatalf("could not read test vault.enpassdb: %v", err)
+	}
+	srcJSON, err := os.ReadFile("../../test/vault.json")
+	if err != nil {
+		t.Fatalf("could not read test vault.json: %v", err)
+	}
 
-	os.WriteFile(filepath.Join(tmpDir, "vault.enpassdb"), srcDB, 0600)
-	os.WriteFile(filepath.Join(tmpDir, "vault.json"), srcJSON, 0600)
+	if err := os.WriteFile(filepath.Join(tmpDir, "vault.enpassdb"), srcDB, 0600); err != nil {
+		t.Fatalf("could not write vault.enpassdb: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "vault.json"), srcJSON, 0600); err != nil {
+		t.Fatalf("could not write vault.json: %v", err)
+	}
 
 	return tmpDir
 }
 
 func TestVault_CreateEntry(t *testing.T) {
 	tmpDir := copyTestVault(t)
-	defer os.RemoveAll(tmpDir)
 
 	vault, err := NewVault(tmpDir, logrus.ErrorLevel)
 	if err != nil {
@@ -44,7 +50,7 @@ func TestVault_CreateEntry(t *testing.T) {
 
 	credentials := &VaultCredentials{Password: testPassword}
 	if err := vault.Open(credentials); err != nil {
-		t.Skipf("skipping test: could not open vault (environmental issue): %v", err)
+		t.Fatalf("could not open vault: %v", err)
 	}
 
 	entry := &EntryData{
@@ -92,7 +98,6 @@ func TestVault_CreateEntry(t *testing.T) {
 
 func TestVault_TrashEntry(t *testing.T) {
 	tmpDir := copyTestVault(t)
-	defer os.RemoveAll(tmpDir)
 
 	vault, err := NewVault(tmpDir, logrus.ErrorLevel)
 	if err != nil {
@@ -102,7 +107,7 @@ func TestVault_TrashEntry(t *testing.T) {
 
 	credentials := &VaultCredentials{Password: testPassword}
 	if err := vault.Open(credentials); err != nil {
-		t.Skipf("skipping test: could not open vault (environmental issue): %v", err)
+		t.Fatalf("could not open vault: %v", err)
 	}
 
 	// Get existing entry
@@ -137,7 +142,6 @@ func TestVault_TrashEntry(t *testing.T) {
 
 func TestVault_RestoreEntry(t *testing.T) {
 	tmpDir := copyTestVault(t)
-	defer os.RemoveAll(tmpDir)
 
 	vault, err := NewVault(tmpDir, logrus.ErrorLevel)
 	if err != nil {
@@ -147,12 +151,17 @@ func TestVault_RestoreEntry(t *testing.T) {
 
 	credentials := &VaultCredentials{Password: testPassword}
 	if err := vault.Open(credentials); err != nil {
-		t.Skipf("skipping test: could not open vault (environmental issue): %v", err)
+		t.Fatalf("could not open vault: %v", err)
 	}
 
 	// Get and trash an entry
-	card, _ := vault.GetEntry("password", []string{"Whatever"}, true)
-	vault.TrashEntry(card.UUID)
+	card, err := vault.GetEntry("password", []string{"Whatever"}, true)
+	if err != nil {
+		t.Fatalf("GetEntry failed: %v", err)
+	}
+	if err := vault.TrashEntry(card.UUID); err != nil {
+		t.Fatalf("TrashEntry failed: %v", err)
+	}
 
 	// Restore it
 	if err := vault.RestoreEntry(card.UUID); err != nil {
@@ -160,7 +169,10 @@ func TestVault_RestoreEntry(t *testing.T) {
 	}
 
 	// Verify it's not trashed
-	cards, _ := vault.GetEntries("password", []string{"Whatever"})
+	cards, err := vault.GetEntries("password", []string{"Whatever"})
+	if err != nil || len(cards) != 1 {
+		t.Fatalf("GetEntries failed: err=%v len=%d", err, len(cards))
+	}
 	if cards[0].IsTrashed() {
 		t.Error("entry should not be trashed after restore")
 	}
@@ -168,7 +180,6 @@ func TestVault_RestoreEntry(t *testing.T) {
 
 func TestVault_DeleteEntry(t *testing.T) {
 	tmpDir := copyTestVault(t)
-	defer os.RemoveAll(tmpDir)
 
 	vault, err := NewVault(tmpDir, logrus.ErrorLevel)
 	if err != nil {
@@ -178,7 +189,7 @@ func TestVault_DeleteEntry(t *testing.T) {
 
 	credentials := &VaultCredentials{Password: testPassword}
 	if err := vault.Open(credentials); err != nil {
-		t.Skipf("skipping test: could not open vault (environmental issue): %v", err)
+		t.Fatalf("could not open vault: %v", err)
 	}
 
 	// Create a new entry to delete
@@ -188,10 +199,15 @@ func TestVault_DeleteEntry(t *testing.T) {
 		Password: "deletepassword",
 		Category: "Login",
 	}
-	uuid, _ := vault.CreateEntry(entry)
+	uuid, err := vault.CreateEntry(entry)
+	if err != nil {
+		t.Fatalf("CreateEntry failed: %v", err)
+	}
 
 	// Trash it first
-	vault.TrashEntry(uuid)
+	if err := vault.TrashEntry(uuid); err != nil {
+		t.Fatalf("TrashEntry failed: %v", err)
+	}
 
 	// Now delete permanently
 	if err := vault.DeleteEntry(uuid); err != nil {
@@ -199,7 +215,10 @@ func TestVault_DeleteEntry(t *testing.T) {
 	}
 
 	// Verify it's gone
-	cards, _ := vault.GetEntries("password", []string{"ToDelete"})
+	cards, err := vault.GetEntries("password", []string{"ToDelete"})
+	if err != nil {
+		t.Fatalf("GetEntries failed: %v", err)
+	}
 	if len(cards) != 0 {
 		t.Error("entry should be deleted")
 	}
@@ -207,7 +226,6 @@ func TestVault_DeleteEntry(t *testing.T) {
 
 func TestVault_UpdateEntry(t *testing.T) {
 	tmpDir := copyTestVault(t)
-	defer os.RemoveAll(tmpDir)
 
 	vault, err := NewVault(tmpDir, logrus.ErrorLevel)
 	if err != nil {
@@ -217,11 +235,14 @@ func TestVault_UpdateEntry(t *testing.T) {
 
 	credentials := &VaultCredentials{Password: testPassword}
 	if err := vault.Open(credentials); err != nil {
-		t.Skipf("skipping test: could not open vault (environmental issue): %v", err)
+		t.Fatalf("could not open vault: %v", err)
 	}
 
 	// Get existing entry
-	card, _ := vault.GetEntry("password", []string{"Whatever"}, true)
+	card, err := vault.GetEntry("password", []string{"Whatever"}, true)
+	if err != nil {
+		t.Fatalf("GetEntry failed: %v", err)
+	}
 	originalUUID := card.UUID
 
 	updates := &EntryData{
@@ -234,7 +255,10 @@ func TestVault_UpdateEntry(t *testing.T) {
 	}
 
 	// Verify changes
-	cards, _ := vault.GetEntries("password", []string{"Updated Title"})
+	cards, err := vault.GetEntries("password", []string{"Updated Title"})
+	if err != nil {
+		t.Fatalf("GetEntries failed: %v", err)
+	}
 	if len(cards) != 1 {
 		t.Fatalf("expected 1 entry, got %d", len(cards))
 	}
@@ -243,7 +267,10 @@ func TestVault_UpdateEntry(t *testing.T) {
 		t.Errorf("expected title 'Updated Title', got %q", cards[0].Title)
 	}
 
-	decrypted, _ := cards[0].Decrypt()
+	decrypted, err := cards[0].Decrypt()
+	if err != nil {
+		t.Fatalf("Decrypt failed: %v", err)
+	}
 	if decrypted != "newpassword123" {
 		t.Errorf("expected password 'newpassword123', got %q", decrypted)
 	}

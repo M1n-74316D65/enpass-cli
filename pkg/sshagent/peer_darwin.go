@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && cgo
 
 package sshagent
 
@@ -26,6 +26,14 @@ var darwinThinWrappers = map[string]struct{}{
 	"ssh": {}, "ssh-add": {}, "ssh-keygen": {}, "git": {}, "git-remote-ssh": {},
 	"bash": {}, "zsh": {}, "fish": {}, "sh": {}, "login": {}, "tmux": {}, "screen": {},
 	"env": {}, "sudo": {},
+}
+
+func isDarwinSubreaper(name string) bool {
+	switch strings.ToLower(strings.TrimPrefix(name, "-")) {
+	case "launchd", "init":
+		return true
+	}
+	return false
 }
 
 func inspectUnixPeer(conn net.Conn) (PeerInfo, error) {
@@ -77,7 +85,7 @@ func inspectUnixPeer(conn net.Conn) (PeerInfo, error) {
 	}
 	startTime2 := kp2.Proc.P_starttime.Sec*1_000_000 + int64(kp2.Proc.P_starttime.Usec)
 	if startTime2 != startTime {
-		return peer, fmt.Errorf("peer process %d exited or reused during inspection", pid)
+		return peer, nil
 	}
 
 	peer.StartTime = startTime
@@ -85,22 +93,37 @@ func inspectUnixPeer(conn net.Conn) (PeerInfo, error) {
 
 	leafName := darwinAppOrBase(exePath, darwinComm(kp))
 	chain := []string{leafName}
-	appName := leafName
-	appStart := startTime
-	foundNonWrapper := !isDarwinThinWrapper(leafName)
+	appName := ""
+	appPath := ""
+	var appStart int64
+	foundNonWrapper := !isDarwinThinWrapper(leafName) && !isDarwinSubreaper(leafName)
+	if foundNonWrapper {
+		appName = leafName
+		appPath = exePath
+		appStart = startTime
+	}
 
+	childStart := startTime
 	curPID := int(kp.Eproc.Ppid)
 	for depth := 0; depth < 16 && curPID > 1; depth++ {
 		pkp, err := unix.SysctlKinfoProc("kern.proc.pid", curPID)
 		if err != nil {
 			break
 		}
+		pStart := pkp.Proc.P_starttime.Sec*1_000_000 + int64(pkp.Proc.P_starttime.Usec)
+		if pStart > childStart {
+			// Parent cannot start after child; stop walk on PID reuse.
+			break
+		}
 		pPath := darwinProcPath(curPID)
 		name := darwinAppOrBase(pPath, darwinComm(pkp))
-		pStart := pkp.Proc.P_starttime.Sec*1_000_000 + int64(pkp.Proc.P_starttime.Usec)
+		if isDarwinSubreaper(name) {
+			break
+		}
 		chain = append([]string{name}, chain...)
 		if !foundNonWrapper && !isDarwinThinWrapper(name) {
 			appName = name
+			appPath = pPath
 			appStart = pStart
 			foundNonWrapper = true
 		}
@@ -108,10 +131,18 @@ func inspectUnixPeer(conn net.Conn) (PeerInfo, error) {
 		if nextPPID == curPID {
 			break
 		}
+		childStart = pStart
 		curPID = nextPPID
 	}
 
+	if appName == "" {
+		appName = leafName
+		appPath = exePath
+		appStart = startTime
+	}
+
 	peer.AppName = appName
+	peer.AppPath = appPath
 	peer.AppStartTime = appStart
 	peer.ProcessChain = chain
 	return peer, nil

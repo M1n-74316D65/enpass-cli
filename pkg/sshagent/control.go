@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"runtime"
@@ -53,6 +54,9 @@ type ControlResponse struct {
 // ControlSocketPath derives the sibling admin control socket path from the SSH agent socket path.
 func ControlSocketPath(agentSocketPath string) string {
 	if runtime.GOOS == "windows" {
+		if agentSocketPath != "" && !strings.EqualFold(agentSocketPath, `\\.\pipe\openssh-ssh-agent`) {
+			return agentSocketPath + "-ctl"
+		}
 		return `\\.\pipe\enpass-cli-agent-ctl`
 	}
 	if agentSocketPath == "" {
@@ -70,14 +74,16 @@ func (a *EnpassAgent) Status() ControlResponse {
 
 	var summaries []StatusKeySummary
 	if a.locked {
-		for _, k := range a.pubCache {
-			summaries = append(summaries, StatusKeySummary{
-				Vault:       k.VaultName,
-				Title:       k.ItemTitle,
-				KeyType:     k.KeyType,
-				Fingerprint: k.Fingerprint,
-				Tags:        k.Tags,
-			})
+		if a.cachePublicKeys {
+			for _, k := range a.pubCache {
+				summaries = append(summaries, StatusKeySummary{
+					Vault:       k.VaultName,
+					Title:       k.ItemTitle,
+					KeyType:     k.KeyType,
+					Fingerprint: k.Fingerprint,
+					Tags:        k.Tags,
+				})
+			}
 		}
 	} else {
 		for _, k := range a.keys {
@@ -124,6 +130,8 @@ func (a *EnpassAgent) ForceReload() error {
 	if unlock == nil {
 		return errors.New("reload is not configured")
 	}
+	a.unlockMu.Lock()
+	defer a.unlockMu.Unlock()
 	keys, err := unlock()
 	if err != nil {
 		return err
@@ -139,33 +147,59 @@ func ServeControl(ctx context.Context, backend *EnpassAgent, ln net.Listener) er
 		_ = ln.Close()
 	}()
 
+	sem := make(chan struct{}, 16)
+	backoff := 5 * time.Millisecond
+
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
 			continue
 		}
+		backoff = 5 * time.Millisecond
+
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
+			return nil
+		}
+
 		go func(c net.Conn) {
-			defer c.Close()
+			defer func() {
+				<-sem
+				_ = c.Close()
+			}()
 			if !verifyControlPeer(c) {
 				return
 			}
 			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 			var req ControlRequest
-			if err := json.NewDecoder(c).Decode(&req); err != nil {
+			if err := json.NewDecoder(io.LimitReader(c, 4096)).Decode(&req); err != nil {
 				_ = json.NewEncoder(c).Encode(ControlResponse{OK: false, Error: "invalid request"})
 				return
 			}
+			action := strings.ToLower(strings.TrimSpace(req.Action))
 			var resp ControlResponse
-			switch strings.ToLower(strings.TrimSpace(req.Action)) {
+			switch action {
 			case "status":
 				resp = backend.Status()
 			case "lock":
 				backend.LockAgent()
 				resp = backend.Status()
 			case "reload":
+				// Interactive unlock (e.g. Touch ID or password prompt) may take > 5s.
+				_ = c.SetDeadline(time.Now().Add(2 * time.Minute))
 				if err := backend.ForceReload(); err != nil {
 					resp = ControlResponse{OK: false, Error: err.Error()}
 				} else {
@@ -186,13 +220,18 @@ func SendControlCommand(ctlPath, action string) (ControlResponse, error) {
 		return ControlResponse{}, fmt.Errorf("could not connect to ssh-agent control socket %q: %w", ctlPath, err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	timeout := 5 * time.Second
+	if strings.EqualFold(strings.TrimSpace(action), "reload") {
+		timeout = 2 * time.Minute
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
 
 	if err := json.NewEncoder(conn).Encode(ControlRequest{Action: action}); err != nil {
 		return ControlResponse{}, err
 	}
 	var resp ControlResponse
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+	if err := json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&resp); err != nil {
 		return ControlResponse{}, err
 	}
 	return resp, nil

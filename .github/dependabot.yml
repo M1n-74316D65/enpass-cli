@@ -6,18 +6,18 @@ updates:
       interval: daily
       time: '04:00'
     open-pull-requests-limit: 10
-    target-branch: dev
+    target-branch: master
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: daily
       time: '04:00'
     open-pull-requests-limit: 10
-    target-branch: dev
+    target-branch: master
   - package-ecosystem: gomod
     directory: "/"
     schedule:
       interval: daily
       time: '04:00'
     open-pull-requests-limit: 10
-    target-branch: dev
+    target-branch: master

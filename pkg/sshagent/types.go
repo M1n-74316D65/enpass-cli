@@ -54,6 +54,7 @@ type LoadedKey struct {
 	PublicKeyInfo
 	Signer    ssh.Signer
 	Bookmarks []SSHBookmark
+	zeroFunc  func()
 }
 
 // PeerInfo describes the local OS process connected to the agent socket/pipe,
@@ -64,6 +65,7 @@ type PeerInfo struct {
 	GID          uint32
 	ExePath      string
 	AppName      string
+	AppPath      string
 	AppStartTime int64
 	ProcessChain []string
 	StartTime    int64
@@ -129,4 +131,5 @@ type AgentOptions struct {
 	Prompter        Prompter
 	ReloadFunc      func() ([]LoadedKey, bool, error) // returns (keys, changed, err)
 	UnlockFunc      UnlockFunc
+	OnListening     func()
 }

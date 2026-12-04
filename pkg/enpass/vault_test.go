@@ -1,6 +1,8 @@
 package enpass
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -11,43 +13,41 @@ const (
 	vaultPath    = "../../test/"
 )
 
-func TestVault_Initialize(t *testing.T) {
-	vault, err := NewVault(vaultPath, logrus.ErrorLevel)
+func openCopiedTestVault(t *testing.T) *Vault {
+	t.Helper()
+	dir := t.TempDir()
+	for _, name := range []string{"vault.enpassdb", "vault.json"} {
+		data, err := os.ReadFile(filepath.Join(vaultPath, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	vault, err := NewVault(dir, logrus.ErrorLevel)
 	if err != nil {
-		t.Errorf("vault initialization failed: %+v", err)
+		t.Fatalf("vault initialization failed: %+v", err)
 	}
-	defer vault.Close()
+	t.Cleanup(vault.Close)
 	credentials := &VaultCredentials{Password: testPassword}
-	if err := vault.Open(credentials); err != nil {
-		t.Errorf("opening vault failed: %+v", err)
+	if err := vault.OpenReadOnly(credentials); err != nil {
+		t.Fatalf("opening vault failed: %+v", err)
 	}
+	return vault
+}
+
+func TestVault_Initialize(t *testing.T) {
+	_ = openCopiedTestVault(t)
 }
 
 func TestVault_GetEntries(t *testing.T) {
-	vault, err := NewVault(vaultPath, logrus.ErrorLevel)
-	if err != nil {
-		t.Errorf("vault initialization failed: %+v", err)
-	}
-	defer vault.Close()
-	credentials := &VaultCredentials{Password: testPassword}
-	if err := vault.Open(credentials); err != nil {
-		t.Errorf("opening vault failed: %+v", err)
-	}
-
+	vault := openCopiedTestVault(t)
 	Assert_GetEntries(t, vault, nil, 1)
 }
 
 func TestVault_GetEntries_Filter_OR(t *testing.T) {
-	vault, err := NewVault(vaultPath, logrus.ErrorLevel)
-	if err != nil {
-		t.Errorf("vault initialization failed: %+v", err)
-	}
-	defer vault.Close()
-	credentials := &VaultCredentials{Password: testPassword}
-	if err := vault.Open(credentials); err != nil {
-		t.Errorf("opening vault failed: %+v", err)
-	}
-
+	vault := openCopiedTestVault(t)
 	vault.FilterAnd = false
 
 	Assert_GetEntries(t, vault, []string{"Whatever"}, 1)              // matches title
@@ -59,16 +59,7 @@ func TestVault_GetEntries_Filter_OR(t *testing.T) {
 }
 
 func TestVault_GetEntries_Filter_AND(t *testing.T) {
-	vault, err := NewVault(vaultPath, logrus.ErrorLevel)
-	if err != nil {
-		t.Errorf("vault initialization failed: %+v", err)
-	}
-	defer vault.Close()
-	credentials := &VaultCredentials{Password: testPassword}
-	if err := vault.Open(credentials); err != nil {
-		t.Errorf("opening vault failed: %+v", err)
-	}
-
+	vault := openCopiedTestVault(t)
 	vault.FilterAnd = true
 
 	Assert_GetEntries(t, vault, []string{"Whatever"}, 1)              // matches title
@@ -80,16 +71,7 @@ func TestVault_GetEntries_Filter_AND(t *testing.T) {
 }
 
 func TestVault_GetEntries_Filter_Exact(t *testing.T) {
-	vault, err := NewVault(vaultPath, logrus.ErrorLevel)
-	if err != nil {
-		t.Errorf("vault initialization failed: %+v", err)
-	}
-	defer vault.Close()
-	credentials := &VaultCredentials{Password: testPassword}
-	if err := vault.Open(credentials); err != nil {
-		t.Errorf("opening vault failed: %+v", err)
-	}
-
+	vault := openCopiedTestVault(t)
 	vault.FilterExact = true
 
 	Assert_GetEntries(t, vault, []string{"Whatever"}, 1)              // matches full title
@@ -101,16 +83,7 @@ func TestVault_GetEntries_Filter_Exact(t *testing.T) {
 }
 
 func TestVault_GetEntries_Filter_Fields(t *testing.T) {
-	vault, err := NewVault(vaultPath, logrus.ErrorLevel)
-	if err != nil {
-		t.Errorf("vault initialization failed: %+v", err)
-	}
-	defer vault.Close()
-	credentials := &VaultCredentials{Password: testPassword}
-	if err := vault.Open(credentials); err != nil {
-		t.Errorf("opening vault failed: %+v", err)
-	}
-
+	vault := openCopiedTestVault(t)
 	vault.FilterAnd = false
 
 	vault.FilterFields = []string{"title"}

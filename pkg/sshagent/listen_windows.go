@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/Microsoft/go-winio"
 	"github.com/sirupsen/logrus"
@@ -59,23 +60,27 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, pipePath string, 
 	}
 
 	backend.StartAutoLock(ctx)
+	backend.notifyListening()
 
 	var (
 		wg      sync.WaitGroup
 		connsMu sync.Mutex
+		closing bool
 		conns   = make(map[net.Conn]struct{})
 	)
 
 	go func() {
 		<-ctx.Done()
-		_ = ln.Close()
 		connsMu.Lock()
+		closing = true
+		_ = ln.Close()
 		for c := range conns {
 			_ = c.Close()
 		}
 		connsMu.Unlock()
 	}()
 
+	backoff := 5 * time.Millisecond
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -86,8 +91,18 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, pipePath string, 
 			if logger != nil {
 				logger.WithError(err).Warn("ssh-agent named pipe accept error")
 			}
+			select {
+			case <-ctx.Done():
+				wg.Wait()
+				return nil
+			case <-time.After(backoff):
+			}
+			if backoff < 100*time.Millisecond {
+				backoff *= 2
+			}
 			continue
 		}
+		backoff = 5 * time.Millisecond
 
 		peer, peerErr := inspectWindowsPeer(conn)
 		if peerErr != nil && logger != nil {
@@ -95,10 +110,16 @@ func ListenAndServe(ctx context.Context, backend *EnpassAgent, pipePath string, 
 		}
 
 		connsMu.Lock()
+		if closing {
+			connsMu.Unlock()
+			_ = conn.Close()
+			wg.Wait()
+			return nil
+		}
 		conns[conn] = struct{}{}
+		wg.Add(1)
 		connsMu.Unlock()
 
-		wg.Add(1)
 		go func(c net.Conn, p PeerInfo) {
 			defer wg.Done()
 			defer func() {

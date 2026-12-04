@@ -5,7 +5,7 @@ A commandline utility for the Enpass password manager.
 
 Installation
 -----
-Go get yourself a compiled binary from [the releases page](https://github.com/hazcod/enpass-cli/releases).
+Go get yourself a compiled binary from [the releases page](https://github.com/M1n-74316D65/enpass-cli/releases).
 
 Quick Start (Zero-Flag Workflow)
 -----
@@ -58,7 +58,7 @@ $ enpasscli inject -i config.tpl -o config.yaml      # renders {{ enpass://... }
 
 $ # list and extract vault attachments
 $ enpasscli attach list
-$ enpasscli attach get "AWS Prod" cert.pem -o ./cert.pem
+$ enpasscli attach get -o ./cert.pem "AWS Prod" cert.pem
 
 $ # session management & status
 $ enpasscli unlock -timeout=4h
@@ -127,7 +127,7 @@ Commands
 | `trash FILTER` | Move an entry matching FILTER to the trash |
 | `restore FILTER` | Restore an entry matching FILTER from the trash |
 | `delete FILTER` | Permanently delete a trashed entry matching FILTER |
-| `ssh-setup` | One-command wizard to configure `ssh-agent`, auto-start service, and shell/SSH config |
+| `ssh-setup` | One-command wizard to configure the auto-start `ssh-agent` service, `~/.ssh/enpass/config`, and `~/.ssh/config` `Include` |
 | `ssh-agent` | Run a 1Password-style, vault-backed SSH agent (see [docs/ssh-agent.md](docs/ssh-agent.md)) |
 | `ssh-import` | Import an existing SSH private key into the vault |
 | `ssh-keygen` | Generate a new SSH key directly into the vault |
@@ -168,14 +168,14 @@ Flags
 | `-clipboardPrimary` | Use primary X11/Wayland selection instead of clipboard for `copy` |
 | `-clear=DURATION` | Auto-clear clipboard after duration (e.g. `45s`, `0` to disable; default: `45s`) |
 | `-chain` | Copy password, then press Enter to copy TOTP code (for `copy`) |
-| `-field=LABEL` | Field label/type to extract (used with `env` and `copy`) |
+| `-field=LABEL` | Field label, type, or `notes` to extract (used with `env` and `copy`) |
 | `-title=TITLE` | Title for `create`/`edit` commands |
 | `-login=LOGIN` | Login/username for `create`/`edit` commands |
 | `-password=PASSWORD` | Password for `create`/`edit` commands |
 | `-generate` | Auto-generate a strong random password for `create`/`edit` commands |
 | `-url=URL` | URL for `create`/`edit` commands |
 | `-notes=NOTES` | Notes for `create`/`edit` commands |
-| `-category=CATEGORY` | Category for `create`/`edit` commands (default: Login) |
+| `-category=CATEGORY` | Category for `create`/`edit` commands (`create` only supports `login`) |
 | `-force` | Skip confirmation prompts for `edit`/`trash`/`delete` commands |
 
 TOTP fields
@@ -223,13 +223,17 @@ Environment Variables
 -----
 | Name | Description |
 | :---: | --- |
+| `ENPASS_CONFIG` | Path to unified `config.toml` (overrides default config discovery) |
 | `ENPASS_VAULT` | Default vault path or configured vault name |
+| `XDG_CONFIG_HOME` | Base directory for `~/.config/enpass-cli` on Linux/Unix |
+| `XDG_RUNTIME_DIR` | Base directory for `enpass-cli/{agent,session}.sock` on Linux |
 | `MASTERPW` | Vault master password (skips the interactive prompt) |
 | `ENP_PIN` | PIN value when `-pin` is enabled (skips the PIN prompt) |
 | `ENP_PIN_PEPPER` | Pepper mixed into the PIN-derived key |
-| `ENP_PIN_ITER_COUNT` | KDF iteration count for the PIN (default: 100000) |
+| `ENP_PIN_ITER_COUNT` | KDF iteration count for the PIN (default: 100000; minimum: 10000) |
 | `ENPASS_SESSION_SOCK` | Override the in-memory session daemon socket/pipe path |
 | `ENPASS_SSH_AUTH_SOCK` | Override the SSH agent socket path used by `ssh-sign` / `ssh-status` / `ssh-doctor` |
+| `SSH_ASKPASS` | External confirmation helper used by Linux `ssh-agent` prompts |
 | `NO_COLOR` | Disable ANSI table styling on TTY output |
 
 Native OS unlock is available via `-biometric` (macOS Keychain + Touch ID) and `-keyring` (macOS Keychain, Linux freedesktop Secret Service via `secret-tool`, or Windows Credential Manager). On first use, enter your vault master password once; `enpass-cli` stores the derived database key in the OS vault for subsequent passwordless unlocks.

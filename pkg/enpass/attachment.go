@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"path/filepath"
 
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 )
+
+const maxAttachmentBytes = 100 << 20 // 100 MiB
 
 // Attachment represents one row of Enpass's `attachment` table.
 // Attachments <= 1 KB are stored inline (`Internal == true`, payload in `Data`).
@@ -44,14 +47,20 @@ func (v *Vault) GetAttachments() ([]Attachment, error) {
 	for rows.Next() {
 		var (
 			att      Attachment
+			name     sql.NullString
+			size     sql.NullInt64
+			mime     sql.NullString
 			internal int
 		)
 		if err := rows.Scan(
-			&att.UUID, &att.ItemUUID, &att.Name, &att.Size,
-			&att.MIME, &internal, &att.password, &att.data,
+			&att.UUID, &att.ItemUUID, &name, &size,
+			&mime, &internal, &att.password, &att.data,
 		); err != nil {
 			return nil, errors.Wrap(err, "could not scan attachment")
 		}
+		att.Name = name.String
+		att.Size = size.Int64
+		att.MIME = mime.String
 		att.Internal = internal != 0
 		out = append(out, att)
 	}
@@ -63,18 +72,30 @@ func (v *Vault) GetAttachments() ([]Attachment, error) {
 // For external `.enpassattach` files (`Internal == false`), it opens the sibling
 // SQLCipher database read-only using `att.password` and reads its payload blob.
 func (v *Vault) ReadAttachment(att Attachment) ([]byte, error) {
+	if att.Size > maxAttachmentBytes {
+		return nil, errors.Errorf("attachment %q exceeds maximum allowed size (%d bytes)", att.Name, maxAttachmentBytes)
+	}
 	if att.Internal {
+		if len(att.data) > maxAttachmentBytes {
+			return nil, errors.Errorf("attachment %q exceeds maximum allowed size (%d bytes)", att.Name, maxAttachmentBytes)
+		}
 		out := make([]byte, len(att.data))
 		copy(out, att.data)
 		return out, nil
 	}
 
+	if _, err := uuid.Parse(att.UUID); err != nil {
+		return nil, errors.Errorf("invalid attachment UUID %q", att.UUID)
+	}
 	if len(att.password) == 0 {
 		return nil, errors.Errorf("attachment %q (%s) has no decryption key", att.Name, att.UUID)
 	}
 
-	vaultDir := filepath.Dir(v.databaseFilename)
+	vaultDir := filepath.Clean(filepath.Dir(v.databaseFilename))
 	attachPath := filepath.Join(vaultDir, att.UUID+".enpassattach")
+	if filepath.Dir(attachPath) != vaultDir {
+		return nil, errors.Errorf("invalid attachment path %q", att.UUID)
+	}
 
 	hexKey := hex.EncodeToString(att.password)
 	if len(hexKey) > masterKeyLength {
@@ -100,6 +121,9 @@ func (v *Vault) ReadAttachment(att Attachment) ([]byte, error) {
 		}
 		_ = db.Close()
 		if qerr == nil {
+			if len(payload) > maxAttachmentBytes {
+				return nil, errors.Errorf("attachment %q exceeds maximum allowed size (%d bytes)", att.Name, maxAttachmentBytes)
+			}
 			return payload, nil
 		}
 	}

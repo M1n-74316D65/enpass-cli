@@ -22,11 +22,11 @@ release-dry-run:
 		--privileged \
 		-e CGO_ENABLED=1 \
 		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v `pwd`:/go/src/$(PACKAGE_NAME) \
-		-v `pwd`/sysroot:/sysroot \
+		-v $(CURDIR):/go/src/$(PACKAGE_NAME) \
+		-v $(CURDIR)/$(SYSROOT_DIR):/sysroot \
 		-w /go/src/$(PACKAGE_NAME) \
 		ghcr.io/goreleaser/goreleaser-cross:${GOLANG_CROSS_VERSION} \
-		--config .github/goreleaser.yml --clean --skip=publish,validate
+		release --config .github/goreleaser.yml --snapshot --clean --skip=publish
 
 .PHONY: release
 release:
@@ -40,8 +40,8 @@ release:
 		-e CGO_ENABLED=1 \
 		--env-file .release-env \
 		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v `pwd`:/go/src/$(PACKAGE_NAME) \
-		-v `pwd`/sysroot:/sysroot \
+		-v $(CURDIR):/go/src/$(PACKAGE_NAME) \
+		-v $(CURDIR)/$(SYSROOT_DIR):/sysroot \
 		-w /go/src/$(PACKAGE_NAME) \
 		ghcr.io/goreleaser/goreleaser-cross:${GOLANG_CROSS_VERSION} \
-		--config .github/goreleaser.yml release --clean
+		release --config .github/goreleaser.yml --clean

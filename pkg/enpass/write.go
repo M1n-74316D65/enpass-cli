@@ -151,8 +151,10 @@ func (v *Vault) CreateEntry(entry *EntryData) (string, error) {
 	if v.db == nil {
 		return "", errors.New("vault is not initialized")
 	}
-
-	if entry.Title == "" {
+	if entry == nil {
+		return "", errors.New("entry data is required")
+	}
+	if strings.TrimSpace(entry.Title) == "" {
 		return "", errors.New("title is required")
 	}
 
@@ -172,6 +174,7 @@ func (v *Vault) CreateEntry(entry *EntryData) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer clear(itemKey)
 
 	encryptedPassword := ""
 	if entry.Password != "" {
@@ -272,6 +275,9 @@ func (v *Vault) UpdateEntry(entryUUID string, updates *EntryData) error {
 	if v.db == nil {
 		return errors.New("vault is not initialized")
 	}
+	if updates == nil {
+		return errors.New("updates data is required")
+	}
 
 	now := time.Now().Unix()
 
@@ -283,13 +289,14 @@ func (v *Vault) UpdateEntry(entryUUID string, updates *EntryData) error {
 
 	var itemKey []byte
 	var currentCategory, currentTemplate sql.NullString
-	err = tx.QueryRow("SELECT key, category, template FROM item WHERE uuid = ?", entryUUID).
+	err = tx.QueryRow("SELECT key, category, template FROM item WHERE uuid = ? AND deleted = 0", entryUUID).
 		Scan(&itemKey, &currentCategory, &currentTemplate)
 	if errors.Is(err, sql.ErrNoRows) {
 		return errors.New("entry not found")
 	} else if err != nil {
 		return errors.Wrap(err, "could not read entry")
 	}
+	defer clear(itemKey)
 
 	itemColumns, err := tableColumns(tx, "item")
 	if err != nil {
@@ -327,22 +334,35 @@ func (v *Vault) UpdateEntry(entryUUID string, updates *EntryData) error {
 	}
 
 	if updates.Password != "" {
-		// Keep the existing key when there is one; only allocate a key for
-		// items that never had a password (or were written without one).
-		if len(itemKey) != 44 {
-			itemKey, err = NewItemKey()
-			if err != nil {
-				return err
-			}
-			itemValues["key"] = itemKey
-		}
-
 		passwordField, ok := loginFieldByType("password")
 		if !ok {
 			return errors.New("login template has no password field")
 		}
 
-		encryptedPassword, err := EncryptValueWithKey(updates.Password, entryUUID, itemKey)
+		// Rotate item.key when updating a sensitive field so two vault snapshots
+		// never reuse the same AES-GCM key/nonce pair across password rotations.
+		newItemKey, err := NewItemKey()
+		if err != nil {
+			return err
+		}
+		defer clear(newItemKey)
+
+		if len(itemKey) == 44 {
+			existingPwd, foundPwd, err := findField(tx, entryUUID, passwordField)
+			if err != nil {
+				return err
+			}
+			var skipID int64 = -1
+			if foundPwd {
+				skipID = existingPwd.id
+			}
+			if err := reencryptItemFields(tx, fieldColumns, entryUUID, itemKey, newItemKey, skipID, now); err != nil {
+				return err
+			}
+		}
+
+		itemValues["key"] = newItemKey
+		encryptedPassword, err := EncryptValueWithKey(updates.Password, entryUUID, newItemKey)
 		if err != nil {
 			return errors.Wrap(err, "could not encrypt password")
 		}
@@ -366,7 +386,7 @@ func (v *Vault) UpdateEntry(entryUUID string, updates *EntryData) error {
 		}
 	}
 
-	if _, err := updateRow(tx, "item", itemColumns, itemValues, "uuid = ?", entryUUID); err != nil {
+	if _, err := updateRow(tx, "item", itemColumns, itemValues, "uuid = ? AND deleted = 0", entryUUID); err != nil {
 		return errors.Wrap(err, "could not update item")
 	}
 
@@ -378,6 +398,73 @@ func (v *Vault) UpdateEntry(entryUUID string, updates *EntryData) error {
 
 	v.logger.WithField("uuid", entryUUID).Debug("updated entry")
 
+	return nil
+}
+
+func reencryptItemFields(tx *sql.Tx, fieldColumns map[string]bool, entryUUID string, oldKey, newKey []byte, skipFieldID, now int64) error {
+	rows, err := tx.Query(`
+		SELECT ID, type, sensitive, value
+		FROM itemfield
+		WHERE item_uuid = ? AND deleted = 0 AND value != ''
+		  AND (type = 'password' OR (sensitive = 1 AND type != 'totp'))
+	`, entryUUID)
+	if err != nil {
+		return errors.Wrap(err, "could not read sensitive item fields for key rotation")
+	}
+
+	type pendingField struct {
+		id       int64
+		newValue string
+	}
+	var toUpdate []pendingField
+	for rows.Next() {
+		var (
+			id        int64
+			fieldType string
+			sensitive int
+			rawVal    string
+		)
+		if err := rows.Scan(&id, &fieldType, &sensitive, &rawVal); err != nil {
+			_ = rows.Close()
+			return errors.Wrap(err, "could not scan sensitive item field")
+		}
+		if id == skipFieldID {
+			continue
+		}
+		card := Card{
+			UUID:      entryUUID,
+			Type:      fieldType,
+			Sensitive: sensitive != 0,
+			value:     rawVal,
+			itemKey:   oldKey,
+		}
+		plain, err := card.Decrypt()
+		if err != nil {
+			_ = rows.Close()
+			return errors.Wrap(err, "could not decrypt field during item key rotation")
+		}
+		enc, err := EncryptValueWithKey(plain, entryUUID, newKey)
+		if err != nil {
+			_ = rows.Close()
+			return errors.Wrap(err, "could not re-encrypt field during item key rotation")
+		}
+		toUpdate = append(toUpdate, pendingField{id: id, newValue: enc})
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return errors.Wrap(err, "error iterating sensitive fields")
+	}
+	_ = rows.Close()
+
+	for _, pf := range toUpdate {
+		if _, err := updateRow(tx, "itemfield", fieldColumns, map[string]interface{}{
+			"value":            pf.newValue,
+			"updated_at":       now,
+			"value_updated_at": now,
+		}, "ID = ?", pf.id); err != nil {
+			return errors.Wrap(err, "could not persist re-encrypted field")
+		}
+	}
 	return nil
 }
 
@@ -476,6 +563,7 @@ func updateField(q sqlExecutor, fieldColumns map[string]bool, existing fieldRow,
 	values := map[string]interface{}{
 		"value":            storedValue,
 		"hash":             valueHash(plainValue),
+		"sensitive":        boolToInt(field.sensitive),
 		"updated_at":       now,
 		"value_updated_at": now,
 	}
@@ -500,24 +588,44 @@ func boolToInt(value bool) int {
 	return 0
 }
 
+func tableExists(q sqlExecutor, table string) (bool, error) {
+	var name string
+	err := q.QueryRow("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return name == table, nil
+}
+
 // TrashEntry moves an entry to the trash
 func (v *Vault) TrashEntry(entryUUID string) error {
 	if v.db == nil {
 		return errors.New("vault is not initialized")
 	}
 
+	cols, err := tableColumns(v.db, "item")
+	if err != nil {
+		return err
+	}
+
 	now := time.Now().Unix()
-	result, err := v.db.Exec("UPDATE item SET trashed = 1, field_updated_at = ?, meta_updated_at = ?, updated_at = ? WHERE uuid = ?",
-		now, now, now, entryUUID)
+	rowsAffected, err := updateRow(v.db, "item", cols, map[string]interface{}{
+		"trashed":          1,
+		"field_updated_at": now,
+		"meta_updated_at":  now,
+		"updated_at":       now,
+	}, "uuid = ? AND deleted = 0", entryUUID)
 	if err != nil {
 		return errors.Wrap(err, "could not trash entry")
 	}
-
-	rowsAffected, _ := result.RowsAffected()
 	if rowsAffected == 0 {
 		return errors.New("entry not found")
 	}
 
+	v.syncVaultInfo()
 	v.logger.WithField("uuid", entryUUID).Debug("trashed entry")
 	return nil
 }
@@ -528,18 +636,26 @@ func (v *Vault) RestoreEntry(entryUUID string) error {
 		return errors.New("vault is not initialized")
 	}
 
+	cols, err := tableColumns(v.db, "item")
+	if err != nil {
+		return err
+	}
+
 	now := time.Now().Unix()
-	result, err := v.db.Exec("UPDATE item SET trashed = 0, field_updated_at = ?, meta_updated_at = ?, updated_at = ? WHERE uuid = ?",
-		now, now, now, entryUUID)
+	rowsAffected, err := updateRow(v.db, "item", cols, map[string]interface{}{
+		"trashed":          0,
+		"field_updated_at": now,
+		"meta_updated_at":  now,
+		"updated_at":       now,
+	}, "uuid = ? AND deleted = 0", entryUUID)
 	if err != nil {
 		return errors.Wrap(err, "could not restore entry")
 	}
-
-	rowsAffected, _ := result.RowsAffected()
 	if rowsAffected == 0 {
 		return errors.New("entry not found")
 	}
 
+	v.syncVaultInfo()
 	v.logger.WithField("uuid", entryUUID).Debug("restored entry")
 	return nil
 }
@@ -556,6 +672,18 @@ func (v *Vault) DeleteEntry(entryUUID string) error {
 		return errors.Wrap(err, "could not begin transaction")
 	}
 	defer tx.Rollback()
+
+	for _, childTable := range []string{"folder_items", "attachment"} {
+		exists, err := tableExists(tx, childTable)
+		if err != nil {
+			return errors.Wrapf(err, "could not inspect table %s", childTable)
+		}
+		if exists {
+			if _, err := tx.Exec("DELETE FROM "+childTable+" WHERE item_uuid = ?", entryUUID); err != nil {
+				return errors.Wrapf(err, "could not delete %s rows", childTable)
+			}
+		}
+	}
 
 	// Delete from itemfield first (foreign key constraint)
 	_, err = tx.Exec("DELETE FROM itemfield WHERE item_uuid = ?", entryUUID)
@@ -591,25 +719,32 @@ func (v *Vault) GetEntryByUUID(entryUUID string) (*Card, error) {
 	}
 
 	row := v.db.QueryRow(`
-		SELECT item.uuid, itemfield.type, item.created_at, item.field_updated_at, item.title,
-		       item.subtitle, item.note, item.trashed, item.archived, item.deleted, item.category,
-		       itemfield.label, itemfield.value, item.key, item.last_used, itemfield.sensitive, item.icon
+		SELECT item.uuid, COALESCE(itemfield.type, ''), item.created_at,
+		       COALESCE(item.field_updated_at, 0), item.title,
+		       COALESCE(item.subtitle, ''), COALESCE(item.note, ''),
+		       item.trashed, item.archived, item.deleted, COALESCE(item.category, ''),
+		       COALESCE(itemfield.label, ''), COALESCE(itemfield.value, ''),
+		       item.key, COALESCE(item.last_used, 0),
+		       COALESCE(itemfield.sensitive, 0), COALESCE(item.icon, '')
 		FROM item
-		INNER JOIN itemfield ON item.uuid = itemfield.item_uuid
-		WHERE item.uuid = ? AND itemfield.sensitive = 1
+		LEFT JOIN itemfield ON item.uuid = itemfield.item_uuid AND itemfield.deleted = 0
+		WHERE item.uuid = ? AND item.deleted = 0
+		ORDER BY itemfield.sensitive DESC, itemfield.orde
 		LIMIT 1
 	`, entryUUID)
 
 	var card Card
+	var sensitiveInt int
 	err := row.Scan(
 		&card.UUID, &card.Type, &card.CreatedAt, &card.UpdatedAt, &card.Title,
 		&card.Subtitle, &card.Note, &card.Trashed, &card.Archived, &card.Deleted, &card.Category,
-		&card.Label, &card.value, &card.itemKey, &card.LastUsed, &card.Sensitive, &card.Icon,
+		&card.Label, &card.value, &card.itemKey, &card.LastUsed, &sensitiveInt, &card.Icon,
 	)
 	if err != nil {
 		return nil, errors.Wrap(err, "could not retrieve entry")
 	}
 
+	card.Sensitive = sensitiveInt != 0
 	card.RawValue = card.value
 	return &card, nil
 }

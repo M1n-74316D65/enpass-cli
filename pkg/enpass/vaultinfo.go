@@ -122,6 +122,11 @@ func (v *Vault) patchVaultInfo(patch map[string]json.RawMessage) error {
 		os.Remove(tmpName)
 		return errors.Wrap(err, "could not set vault info permissions")
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return errors.Wrap(err, "could not sync vault info")
+	}
 	if err := tmp.Close(); err != nil {
 		os.Remove(tmpName)
 		return errors.Wrap(err, "could not close vault info")

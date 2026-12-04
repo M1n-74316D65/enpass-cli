@@ -37,7 +37,7 @@ func runUnlockCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdUnlock, flag.ExitOnError)
 	timeout := fs.Duration("timeout", 4*time.Hour, "Auto-lock TTL for the unlocked session (0 disables).")
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Session daemon socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse unlock flags")
 	}
 
@@ -86,7 +86,7 @@ func runUnlockCommand(logger *logrus.Logger, args *Args) {
 func runLockCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdLock, flag.ExitOnError)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Session daemon socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse lock flags")
 	}
 
@@ -122,7 +122,7 @@ func runLockCommand(logger *logrus.Logger, args *Args) {
 func runStatusCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdStatus, flag.ExitOnError)
 	sock := fs.String("socket", daemon.DefaultSocketPath(), "Session daemon socket path.")
-	if err := fs.Parse(args.filters); err != nil {
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
 		logger.WithError(err).Fatal("could not parse status flags")
 	}
 

@@ -4,6 +4,9 @@ on:
   push:
     branches: [master,main]
 
+permissions:
+  contents: write
+
 jobs:
 
   goreleaser:
@@ -12,7 +15,7 @@ jobs:
     steps:
     - 
       name: Checkout
-      uses: actions/checkout@v2
+      uses: actions/checkout@v4
       with:
         fetch-depth: 0
     -
@@ -53,8 +56,10 @@ jobs:
         git push origin ${TAG}
     -
       name: setup release environment
+      if: steps.semantic.outputs.version != ''
       run: |-
         echo 'GITHUB_TOKEN=${{secrets.GITHUB_TOKEN}}' > .release-env
     -
       name: release publish
+      if: steps.semantic.outputs.version != ''
       run: make release

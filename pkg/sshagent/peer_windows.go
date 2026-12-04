@@ -42,51 +42,72 @@ func inspectWindowsPeer(conn net.Conn) (PeerInfo, error) {
 		Verified: true,
 	}
 
-	exePath := windowsProcPath(pid)
+	exePath, startTime := windowsProcInfo(pid)
 	peer.ExePath = exePath
+	peer.StartTime = startTime
 	leaf := filepath.Base(exePath)
 	if leaf == "." || leaf == "" {
 		return peer, nil
 	}
 	peer.AppName = leaf
+	peer.AppPath = exePath
+	peer.AppStartTime = startTime
 	peer.ProcessChain = []string{leaf}
 
 	// Best-effort parent walk using CreateToolhelp32Snapshot.
 	parents := windowsProcessParents()
 	foundNonWrapper := !isWindowsThinWrapper(leaf)
+	childStart := startTime
 	cur := pid
 	for depth := 0; depth < 16; depth++ {
 		ppid, ok := parents[cur]
 		if !ok || ppid == 0 || ppid == cur {
 			break
 		}
-		pPath := windowsProcPath(ppid)
+		pPath, pStart := windowsProcInfo(ppid)
+		if pStart > 0 && childStart > 0 && pStart > childStart {
+			break
+		}
 		name := filepath.Base(pPath)
 		if name != "" && name != "." {
 			peer.ProcessChain = append([]string{name}, peer.ProcessChain...)
 			if !foundNonWrapper && !isWindowsThinWrapper(name) {
 				peer.AppName = name
+				peer.AppPath = pPath
+				peer.AppStartTime = pStart
 				foundNonWrapper = true
 			}
+		}
+		if pStart > 0 {
+			childStart = pStart
 		}
 		cur = ppid
 	}
 	return peer, nil
 }
 
-func windowsProcPath(pid uint32) string {
+func windowsProcInfo(pid uint32) (string, int64) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return ""
+		return "", 0
 	}
 	defer windows.CloseHandle(h)
+
+	var creation, exit, kernel, user windows.Filetime
+	var startTime int64
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err == nil {
+		ft := (uint64(creation.HighDateTime) << 32) | uint64(creation.LowDateTime)
+		if ft > 0 {
+			startTime = int64(ft & 0x7fffffffffffffff)
+		}
+	}
 
 	buf := make([]uint16, 1024)
 	size := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
-		return ""
+		return "", startTime
 	}
-	return windows.UTF16ToString(buf[:size])
+	return windows.UTF16ToString(buf[:size]), startTime
 }
 
 func windowsProcessParents() map[uint32]uint32 {
