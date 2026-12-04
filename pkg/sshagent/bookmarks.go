@@ -357,7 +357,7 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 		}
 
 		b.WriteString("Host " + strings.Join(bm.Aliases, " ") + "\n")
-		if bm.HostName != "" {
+		if bm.HostName != "" && !strings.ContainsAny(bm.HostName, "*?") {
 			b.WriteString("    HostName " + bm.HostName + "\n")
 		}
 		if bm.User != "" {

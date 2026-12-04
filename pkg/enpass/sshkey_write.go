@@ -24,6 +24,7 @@ type SSHKeyEntryData struct {
 	PublicKey     string
 	Fingerprint   string
 	Passphrase    string
+	URL           string
 	Tag           string
 	Notes         string
 }
@@ -92,7 +93,7 @@ func (v *Vault) CreateSSHKeyEntry(entry *SSHKeyEntryData) (string, error) {
 		"title":            entry.Title,
 		"subtitle":         entry.Fingerprint,
 		"note":             entry.Notes,
-		"icon":             loginIcon(""),
+		"icon":             loginIcon(entry.URL),
 		"category":         loginCategory,
 		"template":         loginTemplate,
 		"auto_submit":      0,
@@ -118,8 +119,15 @@ func (v *Vault) CreateSSHKeyEntry(entry *SSHKeyEntryData) (string, error) {
 			maxOrde = field.orde
 		}
 		storedValue, plainValue := "", ""
-		if field.fieldType == "password" && entry.Passphrase != "" {
-			storedValue, plainValue = encryptedPassphrase, entry.Passphrase
+		switch field.fieldType {
+		case "password":
+			if entry.Passphrase != "" {
+				storedValue, plainValue = encryptedPassphrase, entry.Passphrase
+			}
+		case "url":
+			if entry.URL != "" {
+				storedValue, plainValue = entry.URL, entry.URL
+			}
 		}
 		if err := insertTemplateField(tx, fieldColumns, entryUUID, field, storedValue, plainValue, now); err != nil {
 			return "", errors.Wrapf(err, "could not insert %s template field", field.fieldType)

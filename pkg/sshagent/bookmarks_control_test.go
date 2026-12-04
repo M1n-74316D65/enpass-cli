@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hazcod/enpass-cli/pkg/enpass"
+	"github.com/sirupsen/logrus"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -74,6 +76,91 @@ func TestSyncSSHConfig_Bookmarks_And_IdempotentInclude(t *testing.T) {
 	}
 	if strings.Count(string(mainBytes), "Include ") != 1 {
 		t.Fatalf("expected exactly 1 Include line, got:\n%s", string(mainBytes))
+	}
+}
+
+func TestSyncSSHConfig_URLBookmarks_NoHostNameAndWildcardSafe(t *testing.T) {
+	u, h, p, ok := ParseSSHURL("ssh://alice@*.example.com:2222")
+	if !ok || u != "alice" || h != "*.example.com" || p != 2222 {
+		t.Fatalf("ParseSSHURL wildcard: got (%q, %q, %d, %v)", u, h, p, ok)
+	}
+
+	vaultDir := copyTestVault(t)
+	v, err := enpass.NewVault(vaultDir, logrus.ErrorLevel)
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	if err := v.Open(&enpass.VaultCredentials{Password: testVaultPassword}); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer v.Close()
+
+	pemGH, pubGH, fpGH, err := GenerateSSHKey("ed25519", "GitHub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.CreateSSHKeyEntry(&enpass.SSHKeyEntryData{
+		Title:         "GitHub",
+		PrivateKeyPEM: pemGH,
+		PublicKey:     pubGH,
+		Fingerprint:   fpGH,
+		URL:           "ssh://git@github.com",
+		Tag:           "ssh",
+	}); err != nil {
+		t.Fatalf("CreateSSHKeyEntry GitHub: %v", err)
+	}
+
+	pemWild, pubWild, fpWild, err := GenerateSSHKey("ed25519", "WildcardHost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.CreateSSHKeyEntry(&enpass.SSHKeyEntryData{
+		Title:         "WildcardHost",
+		PrivateKeyPEM: pemWild,
+		PublicKey:     pubWild,
+		Fingerprint:   fpWild,
+		URL:           "ssh://alice@*.example.com",
+		Tag:           "ssh",
+	}); err != nil {
+		t.Fatalf("CreateSSHKeyEntry WildcardHost: %v", err)
+	}
+
+	keys, err := LoadKeysFromVault(v, LoadOptions{VaultName: "TestVault", Tags: []string{"ssh"}})
+	if err != nil {
+		t.Fatalf("LoadKeysFromVault: %v", err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 loaded keys, got %d", len(keys))
+	}
+
+	sshDir := t.TempDir()
+	managedPath, count, err := SyncSSHConfig(keys, nil, "/tmp/enpass-agent.sock", sshDir)
+	if err != nil {
+		t.Fatalf("SyncSSHConfig: %v", err)
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 keys, got %d", count)
+	}
+
+	managedBytes, err := os.ReadFile(managedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	managedStr := string(managedBytes)
+	for _, want := range []string{
+		"Host github.com",
+		"    User git",
+		"Host *.example.com",
+		"    User alice",
+		"    IdentityFile ",
+		"    IdentitiesOnly yes",
+	} {
+		if !strings.Contains(managedStr, want) {
+			t.Errorf("managed config missing %q:\n%s", want, managedStr)
+		}
+	}
+	if strings.Contains(managedStr, "HostName ") {
+		t.Fatalf("expected URL-derived bookmarks not to emit HostName, got:\n%s", managedStr)
 	}
 }
 

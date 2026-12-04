@@ -488,10 +488,9 @@ func extractBookmarksFromItem(g *itemGroup) []SSHBookmark {
 		}
 		if u, h, p, ok := ParseSSHURL(val); ok {
 			urlBMs = append(urlBMs, SSHBookmark{
-				Aliases:  []string{h},
-				HostName: h,
-				User:     u,
-				Port:     p,
+				Aliases: []string{h},
+				User:    u,
+				Port:    p,
 			})
 			continue
 		}

@@ -368,6 +368,7 @@ func runSSHImportCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 	fs := flag.NewFlagSet(cmdSSHImport, flag.ExitOnError)
 	title := fs.String("title", "", "Enpass entry title (required).")
 	filePath := fs.String("file", "", "Path to existing SSH private key file (required).")
+	urlVal := fs.String("url", "", "Optional ssh://user@host[:port] URL for SSH config bookmarking.")
 	tag := fs.String("tag", "ssh", "Enpass tag to assign to the entry.")
 	notes := fs.String("notes", "", "Optional notes.")
 	storePass := fs.Bool("keep-passphrase", true, "Store the key passphrase in the entry if the key is encrypted.")
@@ -420,6 +421,7 @@ func runSSHImportCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 		PublicKey:     pubLine,
 		Fingerprint:   fp,
 		Passphrase:    savedPass,
+		URL:           *urlVal,
 		Tag:           *tag,
 		Notes:         *notes,
 	})
@@ -435,6 +437,7 @@ func runSSHKeygenCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 	fs := flag.NewFlagSet(cmdSSHKeygen, flag.ExitOnError)
 	title := fs.String("title", "", "Enpass entry title (required).")
 	algo := fs.String("algo", "ed25519", "Key algorithm: ed25519, ecdsa, rsa4096, or rsa2048.")
+	urlVal := fs.String("url", "", "Optional ssh://user@host[:port] URL for SSH config bookmarking.")
 	tag := fs.String("tag", "ssh", "Enpass tag to assign to the entry.")
 	notes := fs.String("notes", "", "Optional notes.")
 	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
@@ -458,6 +461,7 @@ func runSSHKeygenCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args)
 		PrivateKeyPEM: privPEM,
 		PublicKey:     pubLine,
 		Fingerprint:   fp,
+		URL:           *urlVal,
 		Tag:           *tag,
 		Notes:         *notes,
 	})
