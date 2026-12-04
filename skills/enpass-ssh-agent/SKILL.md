@@ -1,6 +1,6 @@
 ---
 name: enpass-ssh-agent
-description: Configures and operates enpasscli as a vault-backed SSH agent with Touch ID / biometric or OS keyring approval, vault-stored ssh:// host bookmarks, Git SSH commit signing, key migration, and scoped secret injection. Use whenever the user mentions enpasscli ssh-agent, ssh-setup, ssh-sync-config, ssh-git-setup, ssh-import, ssh-keygen, enpass:// secret references, migrating SSH keys from Proton Pass or files to Enpass, or troubleshooting SSH_AUTH_SOCK, Git SSH signing, or macOS TCC/launchd permissions for Enpass.
+description: Configures and operates enpasscli as a vault-backed SSH agent with Touch ID / biometric or OS keyring approval, vault-stored ssh:// host bookmarks, Git SSH commit signing, key migration, and Enpass-backed environment variables / secret injection. Use whenever the user mentions enpasscli ssh-agent, ssh-setup, ssh-sync-config, ssh-git-setup, ssh-import, ssh-keygen, enpass:// secret references, enpasscli env/read/run/inject, setting up shell env vars or API keys from Enpass, migrating SSH keys from Proton Pass or files to Enpass, or troubleshooting SSH_AUTH_SOCK, Git SSH signing, or macOS TCC/launchd permissions for Enpass.
 ---
 
 # Enpass SSH Agent (`enpasscli`)
@@ -157,12 +157,89 @@ unset _enpass_sock
 - **Coexisting SSH agents**: `Include ~/.ssh/enpass/config` is placed at the top of `~/.ssh/config` (OpenSSH first-match-wins). Verify effective resolution with `ssh -G <user@host> | grep -iE '^(hostname|port|user|identityfile|identityagent|identitiesonly) '`. To uninstall `enpasscli`'s service and include file cleanly, run `enpasscli ssh-setup --uninstall`.
 - **Log rotation**: `launchd` appends to `~/Library/Caches/enpass-cli/ssh-agent.log` without rotation; inspect with `tail` and truncate occasionally.
 
-## Scoped application secrets (`enpass://`)
+## Scoped application secrets and environment variables (`enpass://`)
 
-Prefer child-process injection over exporting long-lived secrets in shell profiles:
+1. **Child-process injection (preferred)** — avoid putting long-lived secrets in global shell environments:
 
 ```sh
-enpasscli read "enpass:///GitHub/password"
+# .env.tpl contains references, not plaintext secrets:
+# EXAMPLE_API_KEY=enpass:///Example Service/API Key
 enpasscli run --env-file=.env.tpl -- ./my-app     # masks secret values on stdout/stderr
 enpasscli inject -i config.tpl -o config.yaml      # renders {{ enpass://... }} (0600 output)
+```
+
+2. **Discover exact item titles and field labels without printing secrets**:
+
+```sh
+enpasscli -json -detailed list "Example Service" |
+  jq '[.[] | {title, fields: [(.fields // [])[] | {type, label, sensitive}]}]'
+```
+
+3. **One-off command or current-shell export**:
+
+```sh
+# Scoped to a single command:
+if secret=$(enpasscli -nonInteractive read "enpass:///Example Service/API Key"); then
+  EXAMPLE_API_KEY="$secret" ./my-app
+  unset secret
+fi
+
+# Or export into the current shell session:
+eval "$(enpasscli env EXAMPLE_API_KEY="Example Service" -field="API Key")"
+```
+
+4. **Persistent shell env vars (`~/.zshenv` + `~/.zshrc` `0600` cache)**:
+
+Never call `enpasscli read` directly inside `~/.zshenv`: `.zshenv` runs on every non-interactive script and would stall or fail on unlock prompts. Instead, source a `0600` cache file in `~/.zshenv` and refresh it atomically in the background from `~/.zshrc` (at most once per hour) **only when `enpasscli status` reports an unlocked session daemon**:
+
+```zsh
+# ~/.zshenv
+if [[ -z "$EXAMPLE_API_KEY" ]]; then
+  _enp_keys_cache="${XDG_CACHE_HOME:-$HOME/.cache}/enpass-cli/api_keys"
+  [[ -s "$_enp_keys_cache" ]] && source "$_enp_keys_cache"
+  unset _enp_keys_cache
+fi
+```
+
+```zsh
+# ~/.zshrc
+(( $+commands[enpasscli] )) && {
+    _enp_cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/enpass-cli"
+    _enp_keys_cache="$_enp_cache_dir/api_keys"
+    [[ -d "$_enp_cache_dir" ]] || { mkdir -p "$_enp_cache_dir"; chmod 700 "$_enp_cache_dir"; }
+
+    _enp_unlocked_re='^Session daemon: running \([1-9][0-9]* unlocked vault\(s\)\)$'
+    if [[ -s "$_enp_keys_cache" ]]; then
+        chmod 600 "$_enp_keys_cache" 2>/dev/null
+        source "$_enp_keys_cache"
+        if (( $(date +%s) - $(stat -f %m "$_enp_keys_cache" 2>/dev/null || echo 0) > 3600 )) &&
+           enpasscli status 2>/dev/null | grep -qE "$_enp_unlocked_re"; then
+            nohup zsh -c '
+                cache="'"$_enp_keys_cache"'"
+                k1=$(enpasscli -nonInteractive read "enpass:///Example Service/API Key" 2>/dev/null)
+                if [[ -n "$k1" ]]; then
+                    tmp="$cache.tmp.$$"
+                    ( umask 077 && printf "export EXAMPLE_API_KEY=%q\n" "$k1" > "$tmp" ) &&
+                        mv -f "$tmp" "$cache"
+                fi
+            ' >/dev/null 2>&1 &!
+        fi
+    elif enpasscli status 2>/dev/null | grep -qE "$_enp_unlocked_re"; then
+        if _enp_k1=$(enpasscli -nonInteractive read 'enpass:///Example Service/API Key' 2>/dev/null) && [[ -n "$_enp_k1" ]]; then
+            export EXAMPLE_API_KEY="$_enp_k1"
+            _enp_tmp="$_enp_keys_cache.tmp.$$"
+            ( umask 077 && printf 'export EXAMPLE_API_KEY=%q\n' "$_enp_k1" > "$_enp_tmp" ) &&
+                mv -f "$_enp_tmp" "$_enp_keys_cache"
+        fi
+        unset _enp_k1 _enp_tmp
+    fi
+    unset _enp_cache_dir _enp_keys_cache _enp_unlocked_re
+}
+```
+
+Verify the cache in a clean shell without printing secret values:
+
+```zsh
+zsh -n ~/.zshenv ~/.zshrc
+env -i HOME="$HOME" PATH="$PATH" zsh -c 'source ~/.zshenv && echo "EXAMPLE_API_KEY=${EXAMPLE_API_KEY:+SET}"'
 ```
