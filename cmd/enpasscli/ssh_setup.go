@@ -335,11 +335,16 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
 		if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 			logger.WithError(err).Fatal("could not create LaunchAgents dir")
 		}
+		logPath := filepath.Join(home, "Library", "Caches", "enpass-cli", "ssh-agent.log")
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+			logger.WithError(err).Fatal("could not create ssh-agent log dir")
+		}
 		var progArgs strings.Builder
 		fmt.Fprintf(&progArgs, "        <string>%s</string>\n", xmlEscapeString(exe))
 		for _, a := range serviceArgs {
 			fmt.Fprintf(&progArgs, "        <string>%s</string>\n", xmlEscapeString(a))
 		}
+		escapedLogPath := xmlEscapeString(logPath)
 		plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -355,13 +360,23 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+    <key>StandardOutPath</key>
+    <string>%s</string>
+    <key>StandardErrorPath</key>
+    <string>%s</string>
 </dict>
 </plist>
-`, progArgs.String())
+`, progArgs.String(), escapedLogPath, escapedLogPath)
 		if err := writeFileAtomic(plistPath, []byte(plist), 0o644); err != nil {
 			logger.WithError(err).Fatal("could not write launchd plist")
 		}
 		fmt.Printf("Installed macOS LaunchAgent (Aqua session for Touch ID): %s\n", plistPath)
+		fmt.Printf("LaunchAgent log: %s\n", logPath)
+		if hasContainerVaultPath(args) {
+			fmt.Printf("Note: macOS blocks launchd services from reading ~/Library/Containers unless %q has Full Disk Access (System Settings -> Privacy & Security -> Full Disk Access) or your vault is moved outside ~/Library/Containers/.\n", exe)
+		}
 		fmt.Printf("Start now with: launchctl load -w %q\n", plistPath)
 
 	case "linux":
@@ -452,6 +467,22 @@ func runSSHDoctorCommand(logger *logrus.Logger, args *Args) {
 		info, err := os.Stat(sock)
 		if err != nil {
 			fmt.Printf("  %s SSH agent socket missing: %s (is 'enpass-cli ssh-agent' running?)\n", failMark, sock)
+			if runtime.GOOS == "darwin" {
+				if home, herr := os.UserHomeDir(); herr == nil {
+					logPath := filepath.Join(home, "Library", "Caches", "enpass-cli", "ssh-agent.log")
+					lastLine := lastNonEmptyLogLine(logPath)
+					if lastLine != "" {
+						fmt.Printf("  %s LaunchAgent log (%s): %s\n", warnMark, logPath, lastLine)
+					}
+					if strings.Contains(strings.ToLower(lastLine), "operation not permitted") || hasContainerVaultPath(args) {
+						exePath, _ := os.Executable()
+						if exePath == "" {
+							exePath = "enpasscli"
+						}
+						fmt.Printf("  %s macOS TCC hint: grant Full Disk Access to %q in System Settings -> Privacy & Security -> Full Disk Access if launchd cannot read a vault under ~/Library/Containers/\n", warnMark, exePath)
+					}
+				}
+			}
 		} else {
 			perm := info.Mode().Perm()
 			if perm&0o077 != 0 {
@@ -500,4 +531,35 @@ func runSSHDoctorCommand(logger *logrus.Logger, args *Args) {
 			fmt.Printf("  %s Git SSH commit signing not enabled (run 'enpass-cli ssh-git-setup')\n", warnMark)
 		}
 	}
+}
+
+func hasContainerVaultPath(args *Args) bool {
+	if args == nil {
+		return false
+	}
+	if args.vaultPath != nil && strings.Contains(*args.vaultPath, "/Library/Containers/") {
+		return true
+	}
+	if args.cfg != nil {
+		for _, v := range args.cfg.Vaults {
+			if strings.Contains(v.Path, "/Library/Containers/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func lastNonEmptyLogLine(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if trimmed := strings.TrimSpace(lines[i]); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

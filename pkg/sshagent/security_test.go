@@ -120,6 +120,22 @@ func TestSyncSSHConfig_InjectionPruningAndInclude(t *testing.T) {
 	if _, err := os.Stat(orphanPub); !os.IsNotExist(err) {
 		t.Fatalf("expected orphan .pub file to be pruned, stat err=%v", err)
 	}
+	if runtime.GOOS != "windows" {
+		entries, err := os.ReadDir(keysDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 {
+			t.Fatalf("expected 1 synced .pub file, got %d", len(entries))
+		}
+		info, err := os.Stat(filepath.Join(keysDir, entries[0].Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected synced .pub file mode 0600, got %04o", perm)
+		}
+	}
 	updatedMain, err := os.ReadFile(mainCfg)
 	if err != nil {
 		t.Fatal(err)

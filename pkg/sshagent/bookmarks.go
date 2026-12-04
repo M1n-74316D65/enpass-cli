@@ -311,7 +311,7 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 		if comment := sanitizePubComment(k.Comment); comment != "" {
 			pubLine += " " + comment
 		}
-		if err := writeFileAtomic(pubPath, []byte(pubLine+"\n"), 0o644); err != nil {
+		if err := writeFileAtomic(pubPath, []byte(pubLine+"\n"), 0o600); err != nil {
 			return "", 0, fmt.Errorf("could not write %q: %w", pubPath, err)
 		}
 		pubPaths[k.Fingerprint] = pubPath
