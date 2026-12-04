@@ -145,3 +145,35 @@ func TestSecurity_UpdateEntryRotatesItemKey(t *testing.T) {
 		t.Fatalf("sibling private key after rotation = %q", gotPriv)
 	}
 }
+
+func TestCard_Decrypt_SensitiveNonPasswordPlaintextFallbackAndStrictPassword(t *testing.T) {
+	// (a) Plaintext sensitive=1 non-password field returns plaintext instead of hex decode failure.
+	cPlain := &Card{
+		UUID:      "a2ec30c0-aeed-41f7-aed7-cc50e69ff506",
+		Type:      "text",
+		Label:     "API Key",
+		Sensitive: true,
+		value:     "plaintext-api-token",
+		itemKey:   make([]byte, 44),
+	}
+	gotPlain, err := cPlain.Decrypt()
+	if err != nil {
+		t.Fatalf("expected plaintext sensitive text field to succeed, got err: %v", err)
+	}
+	if gotPlain != "plaintext-api-token" {
+		t.Fatalf("got %q, want %q", gotPlain, "plaintext-api-token")
+	}
+
+	// (b) Type == "password" stays strictly fail-closed on non-hex ciphertext.
+	cBadPass := &Card{
+		UUID:      "a2ec30c0-aeed-41f7-aed7-cc50e69ff506",
+		Type:      "password",
+		Label:     "Password",
+		Sensitive: true,
+		value:     "not-hex-ciphertext",
+		itemKey:   make([]byte, 44),
+	}
+	if _, err := cBadPass.Decrypt(); err == nil {
+		t.Fatal("expected error for non-hex password field")
+	}
+}

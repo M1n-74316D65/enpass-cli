@@ -107,6 +107,17 @@ func (c *Card) Decrypt() (string, error) {
 		return c.value, nil
 	}
 
+	// Enpass 6 Desktop may store non-password sensitive custom/text fields in plaintext,
+	// whereas enpass-cli (and older versions) AES-256-GCM encrypt sensitive custom fields.
+	// Try AES-256-GCM first for non-password sensitive fields and fall back to plaintext
+	// if it is not valid ciphertext; keep Type == "password" strictly fail-closed.
+	if c.Type != "password" {
+		if pt, ok := c.tryDecryptAESGCM(); ok {
+			return pt, nil
+		}
+		return c.value, nil
+	}
+
 	// If you deleted an item from Enpass, it stays in the database, but the
 	// entries are cleared. The key blob must hold a 32-byte AES key + 12-byte GCM nonce.
 	if len(c.itemKey) != 44 {
@@ -150,4 +161,31 @@ func (c *Card) Decrypt() (string, error) {
 	}
 
 	return string(plaintext), nil
+}
+
+func (c *Card) tryDecryptAESGCM() (string, bool) {
+	if len(c.itemKey) != 44 {
+		return "", false
+	}
+	ciphertextAndTag, err := hex.DecodeString(c.value)
+	if err != nil {
+		return "", false
+	}
+	header, err := hex.DecodeString(strings.ReplaceAll(c.UUID, "-", ""))
+	if err != nil {
+		return "", false
+	}
+	block, err := aes.NewCipher(c.itemKey[:32])
+	if err != nil {
+		return "", false
+	}
+	aesgcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", false
+	}
+	plaintext, err := aesgcm.Open(nil, c.itemKey[32:], ciphertextAndTag, header)
+	if err != nil {
+		return "", false
+	}
+	return string(plaintext), true
 }
