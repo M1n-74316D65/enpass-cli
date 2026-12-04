@@ -43,6 +43,38 @@ static OSStatus enpasscli_keychain_delete_refs(CFStringRef service, CFStringRef 
 	return status;
 }
 
+static OSStatus enpasscli_keychain_exists(const char *serviceChars, const char *accountChars) {
+	CFStringRef service = enpasscli_cf_string(serviceChars);
+	CFStringRef account = enpasscli_cf_string(accountChars);
+	if (service == NULL || account == NULL) {
+		if (service != NULL) {
+			CFRelease(service);
+		}
+		if (account != NULL) {
+			CFRelease(account);
+		}
+		return errSecParam;
+	}
+
+	CFMutableDictionaryRef query = enpasscli_keychain_query(service, account);
+	CFRelease(service);
+	CFRelease(account);
+	if (query == NULL) {
+		return errSecAllocate;
+	}
+
+	CFDictionarySetValue(query, kSecReturnAttributes, kCFBooleanTrue);
+	CFDictionarySetValue(query, kSecMatchLimit, kSecMatchLimitOne);
+
+	CFTypeRef found = NULL;
+	OSStatus status = SecItemCopyMatching((CFDictionaryRef)query, &found);
+	CFRelease(query);
+	if (found != NULL) {
+		CFRelease(found);
+	}
+	return status;
+}
+
 static OSStatus enpasscli_keychain_get(const char *serviceChars, const char *accountChars, CFDataRef *result) {
 	if (result == NULL) {
 		return errSecParam;
@@ -211,14 +243,24 @@ func NewBiometricStore(account string, logLevel logrus.Level) (*BiometricStore, 
 
 func (store *BiometricStore) Read() ([]byte, error) {
 	store.logger.Debug("reading credentials from macOS keychain")
-	if err := authenticateBiometric("Unlock Enpass vault with Touch ID"); err != nil {
-		return nil, err
-	}
 
 	service := C.CString(biometricService)
 	defer C.free(unsafe.Pointer(service))
 	account := C.CString(store.account)
 	defer C.free(unsafe.Pointer(account))
+
+	existsStatus := C.enpasscli_keychain_exists(service, account)
+	if existsStatus == C.errSecItemNotFound {
+		store.logger.Debug("biometric credentials not found")
+		return nil, nil
+	}
+	if existsStatus != C.errSecSuccess {
+		return nil, keychainError("lookup", existsStatus)
+	}
+
+	if err := authenticateBiometric("Unlock Enpass vault with Touch ID"); err != nil {
+		return nil, err
+	}
 
 	var data C.CFDataRef
 	status := C.enpasscli_keychain_get(service, account, &data)
@@ -288,7 +330,7 @@ func keychainError(operation string, status C.OSStatus) error {
 }
 
 func authenticateBiometric(reason string) error {
-	return AuthenticateBiometric(reason, false)
+	return AuthenticateBiometric(reason, true)
 }
 
 // AuthenticateBiometric prompts for macOS Touch ID (and optionally Apple Watch / device passcode).

@@ -169,10 +169,17 @@ func runInitCommand(logger *logrus.Logger, args *Args) {
 		logger.WithError(err).Fatal("could not save config.toml")
 	}
 
+	binName := "enpasscli"
+	if len(os.Args) > 0 && strings.TrimSpace(os.Args[0]) != "" {
+		if base := filepath.Base(os.Args[0]); base != "" && base != "." && base != string(filepath.Separator) {
+			binName = base
+		}
+	}
+
 	fmt.Printf("Saved configuration to %s\n", destPath)
 	fmt.Println("Next steps:")
-	fmt.Println("  enpass-cli list                     # zero-flag vault listing")
-	fmt.Println("  enpass-cli ui                       # interactive 2-pane TUI")
-	fmt.Println("  enpass-cli ssh-setup                # install SSH agent service & ~/.ssh/config")
-	fmt.Println("  enpass-cli completion zsh           # shell tab completions")
+	fmt.Printf("  %s list                     # zero-flag vault listing\n", binName)
+	fmt.Printf("  %s ui                       # interactive 2-pane TUI\n", binName)
+	fmt.Printf("  %s ssh-setup                # install SSH agent service & ~/.ssh/config\n", binName)
+	fmt.Printf("  %s completion zsh           # shell tab completions\n", binName)
 }

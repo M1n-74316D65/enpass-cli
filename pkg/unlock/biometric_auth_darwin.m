@@ -28,7 +28,7 @@ int enpasscli_authenticate_biometric(const char *reasonChars, int allowPasscodeF
 			}
 		}
 
-		LAContext *context = [[LAContext alloc] init];
+		__attribute__((objc_precise_lifetime)) LAContext *context = [[LAContext alloc] init];
 		NSError *canEvaluateError = nil;
 		LAPolicy policy = allowPasscodeFallback
 			? LAPolicyDeviceOwnerAuthentication
@@ -53,6 +53,7 @@ int enpasscli_authenticate_biometric(const char *reasonChars, int allowPasscodeF
 		}];
 
 		dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+		[context invalidate];
 		if (!authenticated) {
 			if (errorOut != NULL) {
 				*errorOut = enpasscli_copy_error(authError);
