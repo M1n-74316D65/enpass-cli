@@ -400,6 +400,25 @@ complete -o default -F _enpasscli_completions enpass-cli
 `, cmds, globals, subCases.String())
 }
 
+func zshArgDescEscape(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `:`, `\:`)
+	return shellQuote(r.Replace(s))
+}
+
+func formatZshFlagSpec(f cliFlagSpec) string {
+	desc := zshArgDescEscape(f.Desc)
+	if f.Takes == "" {
+		return fmt.Sprintf("'%s[%s]'", f.Name, desc)
+	}
+	if len(f.Values) > 0 {
+		return fmt.Sprintf("'%s=[%s]:%s:(%s)'", f.Name, desc, f.Takes, strings.Join(f.Values, " "))
+	}
+	if f.Takes == "PATH" {
+		return fmt.Sprintf("'%s=[%s]:%s:_files'", f.Name, desc, f.Takes)
+	}
+	return fmt.Sprintf("'%s=[%s]:%s:'", f.Name, desc, f.Takes)
+}
+
 func buildZshCompletion() string {
 	var cmdLines strings.Builder
 	for _, c := range cliCommandSpecs {
@@ -408,15 +427,7 @@ func buildZshCompletion() string {
 
 	var globalLines strings.Builder
 	for _, f := range globalCLIFlags {
-		if f.Takes != "" {
-			if len(f.Values) > 0 {
-				fmt.Fprintf(&globalLines, "        '%s=[%s]:%s:(%s)'\n", f.Name, shellQuote(f.Desc), f.Takes, strings.Join(f.Values, " "))
-			} else {
-				fmt.Fprintf(&globalLines, "        '%s=[%s]:%s:'\n", f.Name, shellQuote(f.Desc), f.Takes)
-			}
-		} else {
-			fmt.Fprintf(&globalLines, "        '%s[%s]'\n", f.Name, shellQuote(f.Desc))
-		}
+		fmt.Fprintf(&globalLines, "        %s\n", formatZshFlagSpec(f))
 	}
 
 	var subCases strings.Builder
@@ -426,17 +437,9 @@ func buildZshCompletion() string {
 		}
 		fmt.Fprintf(&subCases, "                %s)\n", c.Name)
 		if len(c.Flags) > 0 {
-			subCases.WriteString("                    _arguments -s \\\n")
+			subCases.WriteString("                    _arguments \\\n")
 			for _, f := range c.Flags {
-				if f.Takes != "" {
-					if len(f.Values) > 0 {
-						fmt.Fprintf(&subCases, "                        '%s=[%s]:%s:(%s)' \\\n", f.Name, shellQuote(f.Desc), f.Takes, strings.Join(f.Values, " "))
-					} else {
-						fmt.Fprintf(&subCases, "                        '%s=[%s]:%s:' \\\n", f.Name, shellQuote(f.Desc), f.Takes)
-					}
-				} else {
-					fmt.Fprintf(&subCases, "                        '%s[%s]' \\\n", f.Name, shellQuote(f.Desc))
-				}
+				fmt.Fprintf(&subCases, "                        %s \\\n", formatZshFlagSpec(f))
 			}
 			if len(c.Subcmds) > 0 {
 				fmt.Fprintf(&subCases, "                        '1:subcommand:(%s)' \\\n", strings.Join(c.Subcmds, " "))
@@ -450,6 +453,9 @@ func buildZshCompletion() string {
 
 	return fmt.Sprintf(`#compdef enpasscli enpass-cli
 _enpasscli() {
+    local context state state_descr line
+    typeset -A opt_args
+
     local -a commands
     commands=(
 %s    )
@@ -469,13 +475,15 @@ _enpasscli() {
         args)
             case "${line[1]}" in
 %s                *)
-                    _default
+                    _arguments "${global_flags[@]}" '*:arg:_default'
                     ;;
             esac
             ;;
     esac
 }
-if (( $+functions[compdef] )); then
+if [[ "${funcstack[1]:-}" == "_enpasscli" ]]; then
+    _enpasscli "$@"
+elif (( $+functions[compdef] )); then
     compdef _enpasscli enpasscli enpass-cli
 fi
 `, cmdLines.String(), globalLines.String(), subCases.String())

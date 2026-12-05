@@ -471,6 +471,16 @@ func generateShellInitScript(rawShell string, opts shellInitOptions) (string, er
 			return "", err
 		}
 		b.WriteString("\n" + comp)
+		if sh == "zsh" {
+			b.WriteString(`_enpasscli_ensure_compdef() {
+    if (( $+functions[compdef] )) && [[ "${_comps[enpasscli]:-}" != "_enpasscli" ]]; then
+        compdef _enpasscli enpasscli enpass-cli
+    fi
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _enpasscli_ensure_compdef
+`)
+		}
 	}
 
 	return b.String(), nil

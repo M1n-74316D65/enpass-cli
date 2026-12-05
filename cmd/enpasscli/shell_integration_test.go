@@ -296,3 +296,87 @@ func TestShellInit_InstallAndUninstall_AllShells(t *testing.T) {
 		})
 	}
 }
+
+func TestZshCompletion_AutoloadAndLateCompinit(t *testing.T) {
+	zshComp, err := generateCompletionScript("zsh")
+	if err != nil {
+		t.Fatalf("generateCompletionScript(zsh): %v", err)
+	}
+
+	required := []string{
+		"local context state state_descr line",
+		"typeset -A opt_args",
+		`\[\:port\]`,
+		":_files",
+		"${funcstack[1]:-}",
+	}
+	for _, want := range required {
+		if !strings.Contains(zshComp, want) {
+			t.Errorf("zsh completion missing %q", want)
+		}
+	}
+	if strings.Contains(zshComp, "_arguments -s") {
+		t.Error("zsh completion should not use _arguments -s with multi-character single-dash Go flags")
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("zsh runtime test skipped on windows")
+	}
+	zshPath, err := exec.LookPath("zsh")
+	if err != nil {
+		t.Skip("zsh not installed")
+	}
+
+	tmp := t.TempDir()
+	compFile := filepath.Join(tmp, "_enpasscli")
+	if err := os.WriteFile(compFile, []byte(zshComp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test 1: fpath autoload with setopt nounset enabled.
+	autoloadCmd := fmt.Sprintf(`
+set -u
+fpath=(%q $fpath)
+autoload -Uz compinit
+compinit -u -d %q
+printf "C1=[%%s]\nC2=[%%s]\n" "${_comps[enpasscli]:-}" "${_comps[enpass-cli]:-}"
+`, tmp, filepath.Join(tmp, "zcompdump"))
+	out1, err := exec.Command(zshPath, "-f", "-c", autoloadCmd).CombinedOutput()
+	if err != nil {
+		t.Fatalf("zsh fpath autoload failed: %v\n%s", err, string(out1))
+	}
+	if !strings.Contains(string(out1), "C1=[_enpasscli]") || !strings.Contains(string(out1), "C2=[_enpasscli]") {
+		t.Fatalf("unexpected fpath autoload registrations:\n%s", string(out1))
+	}
+
+	// Test 2: eval + late compinit recovery via _enpasscli_ensure_compdef.
+	initScript, err := generateShellInitScript("zsh", shellInitOptions{
+		SocketPath: "/tmp/enpass-test.sock",
+		TargetOS:   runtime.GOOS,
+		NoSSHAgent: true,
+		NoHelpers:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initFile := filepath.Join(tmp, "init.zsh")
+	if err := os.WriteFile(initFile, []byte(initScript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	lateCmd := fmt.Sprintf(`
+source %q
+autoload -Uz compinit
+compinit -u -d %q
+_enpasscli_ensure_compdef
+printf "L1=[%%s]\nL2=[%%s]\n" "${_comps[enpasscli]:-}" "${_comps[enpass-cli]:-}"
+`, initFile, filepath.Join(tmp, "zcompdump2"))
+	out2, err := exec.Command(zshPath, "-f", "-c", lateCmd).CombinedOutput()
+	if err != nil {
+		t.Fatalf("zsh late-compinit recovery failed: %v\n%s", err, string(out2))
+	}
+	if !strings.Contains(string(out2), "L1=[_enpasscli]") || !strings.Contains(string(out2), "L2=[_enpasscli]") {
+		t.Fatalf("unexpected late-compinit registrations:\n%s", string(out2))
+	}
+}
+
