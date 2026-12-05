@@ -160,7 +160,7 @@ func runStatusCommand(logger *logrus.Logger, args *Args) {
 			fmt.Printf("  - %s (%s)\n", v.VaultPath, rem)
 		}
 	} else {
-		fmt.Println("Session daemon: not running (run 'enpass-cli unlock')")
+		fmt.Println("Session daemon: not running (run 'enpasscli unlock')")
 	}
 
 	if st.SSHAgent != nil {

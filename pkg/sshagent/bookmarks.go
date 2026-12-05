@@ -22,6 +22,11 @@ type SSHBookmark struct {
 	Key      PublicKeyInfo
 }
 
+// IsSafeSSHConfigToken reports whether s is safe to emit as a token in ~/.ssh/enpass/config.
+func IsSafeSSHConfigToken(s string) bool {
+	return isSafeSSHConfigToken(s)
+}
+
 func isSafeSSHConfigToken(s string) bool {
 	if s == "" {
 		return false
@@ -335,7 +340,7 @@ func SyncSSHConfig(keys []LoadedKey, rules []KeyRuleConfig, socketPath, sshDir s
 	bookmarks := BuildBookmarks(keys, rules)
 
 	var b strings.Builder
-	b.WriteString("# Managed by enpass-cli (do not edit manually; run `enpass-cli ssh-sync-config` to refresh)\n\n")
+	b.WriteString("# Managed by enpasscli (do not edit manually; run `enpasscli ssh-sync-config` to refresh)\n\n")
 
 	for _, bm := range bookmarks {
 		if len(bm.Aliases) == 0 {
@@ -477,6 +482,11 @@ func hasTopLevelInclude(content string, targets []string) bool {
 		}
 	}
 	return false
+}
+
+// ExportedPubFilename returns the deterministic .pub filename generated under ~/.ssh/enpass/keys/.
+func ExportedPubFilename(title, fp string) string {
+	return sanitizeKeyFilename(title, fp) + ".pub"
 }
 
 func sanitizeKeyFilename(title, fp string) string {

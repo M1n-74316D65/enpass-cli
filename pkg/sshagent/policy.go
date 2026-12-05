@@ -2,9 +2,22 @@ package sshagent
 
 import (
 	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// ApprovalSummary is a point-in-time view of one cached approval in PolicyEngine.
+type ApprovalSummary struct {
+	Fingerprint  string    `json:"fingerprint"`
+	KeyTitle     string    `json:"key_title,omitempty"`
+	Scope        string    `json:"scope"`
+	DisplayScope string    `json:"display_scope"`
+	ExpiresAt    time.Time `json:"expires_at,omitempty"`
+	UntilLock    bool      `json:"until_lock,omitempty"`
+}
 
 type approvalCacheKey struct {
 	fingerprint string
@@ -91,6 +104,73 @@ func (p *PolicyEngine) Clear() {
 	defer p.cacheMu.Unlock()
 	p.clearGen++
 	clear(p.cache)
+}
+
+// Snapshot returns all currently active cached approvals, pruning any expired entries.
+func (p *PolicyEngine) Snapshot() []ApprovalSummary {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+
+	now := p.now()
+	out := make([]ApprovalSummary, 0, len(p.cache))
+	for k, exp := range p.cache {
+		if !exp.IsZero() && now.After(exp) {
+			delete(p.cache, k)
+			continue
+		}
+		out = append(out, ApprovalSummary{
+			Fingerprint:  k.fingerprint,
+			Scope:        k.scope,
+			DisplayScope: formatDisplayScope(k.scope),
+			ExpiresAt:    exp,
+			UntilLock:    exp.IsZero(),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Fingerprint != out[j].Fingerprint {
+			return out[i].Fingerprint < out[j].Fingerprint
+		}
+		return out[i].Scope < out[j].Scope
+	})
+	return out
+}
+
+// Revoke removes one cached approval identified by fingerprint and raw scope.
+func (p *PolicyEngine) Revoke(fingerprint, scope string) bool {
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	p.clearGen++
+	k := approvalCacheKey{fingerprint: fingerprint, scope: scope}
+	if _, ok := p.cache[k]; !ok {
+		return false
+	}
+	delete(p.cache, k)
+	return true
+}
+
+func formatDisplayScope(scope string) string {
+	if scope == "*" {
+		return "All apps (once)"
+	}
+	if strings.HasPrefix(scope, "app:") {
+		rest := strings.TrimPrefix(scope, "app:")
+		if idx := strings.LastIndexByte(rest, ':'); idx > 0 {
+			rest = rest[:idx]
+		}
+		base := filepath.Base(rest)
+		if base != "" && base != "." {
+			return base
+		}
+		return rest
+	}
+	if strings.HasPrefix(scope, "pid:") {
+		rest := strings.TrimPrefix(scope, "pid:")
+		if idx := strings.IndexByte(rest, ':'); idx > 0 {
+			return "PID " + rest[:idx]
+		}
+		return "PID " + rest
+	}
+	return scope
 }
 
 func (p *PolicyEngine) cacheKeyFor(req ApprovalRequest) (approvalCacheKey, bool) {

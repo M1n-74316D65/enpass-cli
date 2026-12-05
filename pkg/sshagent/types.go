@@ -47,14 +47,14 @@ type PublicKeyInfo struct {
 	Category    string
 	Tags        []string
 	PublicKey   ssh.PublicKey
+	Bookmarks   []SSHBookmark
 }
 
 // LoadedKey pairs public key metadata with its in-memory ssh.Signer.
 type LoadedKey struct {
 	PublicKeyInfo
-	Signer    ssh.Signer
-	Bookmarks []SSHBookmark
-	zeroFunc  func()
+	Signer   ssh.Signer
+	zeroFunc func()
 }
 
 // PeerInfo describes the local OS process connected to the agent socket/pipe,

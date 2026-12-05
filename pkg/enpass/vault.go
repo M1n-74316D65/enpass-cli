@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,6 +57,15 @@ type VaultCredentials struct {
 
 func (credentials *VaultCredentials) IsComplete() bool {
 	return credentials.Password != "" || len(credentials.DBKey) > 0
+}
+
+// SetLogOutput redirects the vault's internal logger output (e.g., to io.Discard
+// while an interactive TUI owns the terminal).
+func (v *Vault) SetLogOutput(w io.Writer) {
+	if v == nil || w == nil {
+		return
+	}
+	v.logger.SetOutput(w)
 }
 
 // NewVault : Create new instance of vault and load vault info

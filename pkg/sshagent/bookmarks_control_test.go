@@ -233,3 +233,127 @@ func TestControlSocket_Status_Lock_Reload(t *testing.T) {
 	_ = ssh.FingerprintSHA256(signer.PublicKey())
 	_ = time.Second
 }
+
+type noopPrompter struct{}
+
+func (noopPrompter) Approve(ApprovalRequest) error { return nil }
+
+func TestControlSocket_EnrichedStatus_Approvals_Revoke_And_LockedBookmarks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix control socket test")
+	}
+
+	pemStr, _, fp, err := GenerateSSHKey("ed25519", "DeployKey")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ParsePrivateKey([]byte(pemStr), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := []LoadedKey{{
+		PublicKeyInfo: PublicKeyInfo{
+			VaultName:   "TestVault",
+			ItemUUID:    "item-1",
+			ItemTitle:   "DeployKey",
+			KeyType:     signer.PublicKey().Type(),
+			Fingerprint: fp,
+			Comment:     "TestVault/DeployKey",
+			PublicKey:   signer.PublicKey(),
+			Bookmarks: []SSHBookmark{{
+				Aliases: []string{"prod-host"},
+				User:    "deploy",
+				Port:    2222,
+			}},
+		},
+		Signer: signer,
+	}}
+
+	backend := NewEnpassAgent(keys, AgentOptions{
+		ApprovalMode:    ApprovalPerApp,
+		ApprovalTTL:     5 * time.Minute,
+		AutoLock:        10 * time.Minute,
+		CachePublicKeys: true,
+		Prompter:        noopPrompter{},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sockDir, err := os.MkdirTemp("/tmp", "ep-ctl2-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "agent.sock")
+	stopCtl, err := startControlListener(ctx, backend, sockPath)
+	if err != nil {
+		t.Fatalf("startControlListener: %v", err)
+	}
+	defer stopCtl()
+
+	// Trigger signing as a verified app so PolicyEngine caches an approval.
+	ca := backend.NewConnAgent(PeerInfo{
+		PID:          777,
+		AppName:      "Ghostty",
+		AppPath:      "/Applications/Ghostty.app",
+		AppStartTime: 123456,
+		Verified:     true,
+	})
+	if _, err := ca.Sign(signer.PublicKey(), []byte("payload")); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	ctlPath := ControlSocketPath(sockPath)
+	st, err := SendControlCommand(ctlPath, "status")
+	if err != nil || !st.OK {
+		t.Fatalf("status failed: %+v, err=%v", st, err)
+	}
+	if len(st.Keys) != 1 || st.Keys[0].PublicKey == "" || len(st.Keys[0].Bookmarks) != 1 {
+		t.Fatalf("expected enriched PublicKey + Bookmarks in status: %+v", st.Keys)
+	}
+	if st.AutoLockIn <= 0 || st.EventSeq == 0 {
+		t.Fatalf("expected positive AutoLockIn and EventSeq, got autoLockIn=%d seq=%d", st.AutoLockIn, st.EventSeq)
+	}
+	if len(st.Approvals) != 1 || st.Approvals[0].DisplayScope != "Ghostty.app" || st.Approvals[0].KeyTitle != "DeployKey" {
+		t.Fatalf("unexpected Approvals snapshot: %+v", st.Approvals)
+	}
+
+	// Revoke missing scope returns error.
+	badRevoke, err := SendControlRequest(ctlPath, ControlRequest{
+		Action:      "revoke-approval",
+		Fingerprint: fp,
+		Scope:       "nonexistent",
+	})
+	if err != nil || badRevoke.OK {
+		t.Fatalf("expected OK=false for missing approval, got %+v err=%v", badRevoke, err)
+	}
+
+	// Revoke active approval.
+	revResp, err := SendControlRequest(ctlPath, ControlRequest{
+		Action:      "revoke-approval",
+		Fingerprint: st.Approvals[0].Fingerprint,
+		Scope:       st.Approvals[0].Scope,
+	})
+	if err != nil || !revResp.OK || len(revResp.Approvals) != 0 {
+		t.Fatalf("expected approval revoked, got %+v err=%v", revResp, err)
+	}
+
+	// Re-approve, then clear-approvals.
+	if _, err := ca.Sign(signer.PublicKey(), []byte("payload2")); err != nil {
+		t.Fatalf("Sign 2: %v", err)
+	}
+	clrResp, err := SendControlCommand(ctlPath, "clear-approvals")
+	if err != nil || !clrResp.OK || len(clrResp.Approvals) != 0 {
+		t.Fatalf("expected clear-approvals empty, got %+v err=%v", clrResp, err)
+	}
+
+	// Lock agent -> bookmarks remain preserved in pubCache when CachePublicKeys is true.
+	lockedResp, err := SendControlCommand(ctlPath, "lock")
+	if err != nil || !lockedResp.OK || !lockedResp.Locked {
+		t.Fatalf("expected locked status, got %+v err=%v", lockedResp, err)
+	}
+	if len(lockedResp.Keys) != 1 || len(lockedResp.Keys[0].Bookmarks) != 1 {
+		t.Fatalf("expected locked pubCache to preserve bookmarks, got %+v", lockedResp.Keys)
+	}
+}

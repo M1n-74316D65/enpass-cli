@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -18,6 +20,7 @@ import (
 	"github.com/hazcod/enpass-cli/pkg/config"
 	"github.com/hazcod/enpass-cli/pkg/enpass"
 	"github.com/hazcod/enpass-cli/pkg/sshagent"
+	"github.com/hazcod/enpass-cli/pkg/tui"
 	"github.com/sirupsen/logrus"
 	"golang.org/x/crypto/ssh"
 )
@@ -51,7 +54,7 @@ func runSSHControlAction(logger *logrus.Logger, args *Args, action string) {
 	ctl := sshagent.ControlSocketPath(sock)
 	resp, err := sshagent.SendControlCommand(ctl, action)
 	if err != nil {
-		logger.WithError(err).Fatal("ssh-agent control request failed (is 'enpass-cli ssh-agent' running?)")
+		logger.WithError(err).Fatal("ssh-agent control request failed (is 'enpasscli ssh-agent' running?)")
 	}
 	if !resp.OK {
 		logger.Fatalf("ssh-agent %s failed: %s", action, resp.Error)
@@ -110,24 +113,29 @@ func runSSHSyncConfigCommand(logger *logrus.Logger, args *Args) {
 	fmt.Printf("Synced %d SSH key(s) and wrote %s\n", count, managedPath)
 }
 
+func extractSSHKeyRules(cfg *config.Config) []sshagent.KeyRuleConfig {
+	if cfg == nil || len(cfg.SSHKeys) == 0 {
+		return nil
+	}
+	rules := make([]sshagent.KeyRuleConfig, 0, len(cfg.SSHKeys))
+	for _, r := range cfg.SSHKeys {
+		rules = append(rules, sshagent.KeyRuleConfig{
+			Item:     r.Item,
+			Vault:    r.Vault,
+			Tag:      r.Tag,
+			Category: r.Category,
+			Hosts:    r.Hosts,
+			HostName: r.HostName,
+			User:     r.User,
+			Port:     r.Port,
+		})
+	}
+	return rules
+}
+
 func loadAllConfiguredSSHKeys(logger *logrus.Logger, args *Args) ([]sshagent.LoadedKey, []sshagent.KeyRuleConfig) {
 	var allKeys []sshagent.LoadedKey
-	var rules []sshagent.KeyRuleConfig
-
-	if args.cfg != nil && len(args.cfg.SSHKeys) > 0 {
-		for _, r := range args.cfg.SSHKeys {
-			rules = append(rules, sshagent.KeyRuleConfig{
-				Item:     r.Item,
-				Vault:    r.Vault,
-				Tag:      r.Tag,
-				Category: r.Category,
-				Hosts:    r.Hosts,
-				HostName: r.HostName,
-				User:     r.User,
-				Port:     r.Port,
-			})
-		}
-	}
+	rules := extractSSHKeyRules(args.cfg)
 
 	var vaults []config.VaultConfig
 	if *args.vaultPath != "" {
@@ -305,7 +313,7 @@ func runSSHSetupCommand(logger *logrus.Logger, args *Args) {
 
 	exe, err := os.Executable()
 	if err != nil {
-		logger.WithError(err).Fatal("could not determine enpass-cli binary path")
+		logger.WithError(err).Fatal("could not determine enpasscli binary path")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -430,14 +438,15 @@ WantedBy=default.target
 			if err := sshagent.EnsureSSHConfigInclude(""); err != nil {
 				logger.WithError(err).Fatal("could not update ~/.ssh/config Include")
 			}
-			fmt.Printf("Preserved existing %s and ensured ~/.ssh/config Include (run 'enpass-cli ssh-sync-config' to refresh)\n", managedCfg)
+			fmt.Printf("Preserved existing %s and ensured ~/.ssh/config Include (run 'enpasscli ssh-sync-config' to refresh)\n", managedCfg)
 		} else {
 			managedPath, _, err := sshagent.SyncSSHConfig(nil, nil, sock, "")
 			if err != nil {
 				logger.WithError(err).Fatal("could not configure ~/.ssh/enpass/config")
 			}
-			fmt.Printf("Updated SSH client config include via %s (run 'enpass-cli ssh-sync-config' after adding keys/bookmarks)\n", managedPath)
+			fmt.Printf("Updated SSH client config include via %s (run 'enpasscli ssh-sync-config' after adding keys/bookmarks)\n", managedPath)
 		}
+		fmt.Println("Enable shell integration (SSH_AUTH_SOCK, completions & helpers): enpasscli shell-init")
 	}
 }
 
@@ -448,77 +457,159 @@ func runSSHDoctorCommand(logger *logrus.Logger, args *Args) {
 		logger.WithError(err).Fatal("could not parse ssh-doctor flags")
 	}
 
-	okMark := "[OK]"
-	warnMark := "[WARN]"
-	failMark := "[FAIL]"
+	sock := resolveAgentSocketForCLI(args, *socketFlag)
+	checks := collectSSHDoctorChecks(args, sock)
 
-	fmt.Println("enpass-cli ssh-doctor:")
+	fmt.Println("enpasscli ssh-doctor:")
+	for _, c := range checks {
+		mark := "[OK]"
+		switch c.Status {
+		case tui.DoctorWarn:
+			mark = "[WARN]"
+		case tui.DoctorFail:
+			mark = "[FAIL]"
+		}
+		fmt.Printf("  %s %s\n", mark, c.Detail)
+		if c.Hint != "" {
+			fmt.Printf("  [WARN] %s\n", c.Hint)
+		}
+	}
+}
+
+func collectSSHDoctorChecks(args *Args, sock string) []tui.DoctorCheck {
+	var checks []tui.DoctorCheck
 
 	// 1. Config check
-	if args.cfgPath != "" {
-		fmt.Printf("  %s Config loaded: %s (%d vault(s))\n", okMark, args.cfgPath, len(args.cfg.Vaults))
+	if args != nil && args.cfgPath != "" {
+		nVaults := 0
+		if args.cfg != nil {
+			nVaults = len(args.cfg.Vaults)
+		}
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "Config",
+			Status: tui.DoctorOK,
+			Detail: fmt.Sprintf("Config loaded: %s (%d vault(s))", args.cfgPath, nVaults),
+		})
 	} else {
-		fmt.Printf("  %s No config.toml/agent.toml found (run 'enpass-cli init')\n", warnMark)
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "Config",
+			Status: tui.DoctorWarn,
+			Detail: "No config.toml/agent.toml found (run 'enpasscli init')",
+		})
 	}
 
 	// 2. Socket check
-	sock := resolveAgentSocketForCLI(args, *socketFlag)
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(sock)
 		if err != nil {
-			fmt.Printf("  %s SSH agent socket missing: %s (is 'enpass-cli ssh-agent' running?)\n", failMark, sock)
+			var hint string
 			if runtime.GOOS == "darwin" {
 				if home, herr := os.UserHomeDir(); herr == nil {
 					logPath := filepath.Join(home, "Library", "Caches", "enpass-cli", "ssh-agent.log")
 					lastLine := lastNonEmptyLogLine(logPath)
 					if lastLine != "" {
-						fmt.Printf("  %s LaunchAgent log (%s): %s\n", warnMark, logPath, lastLine)
+						hint = fmt.Sprintf("LaunchAgent log (%s): %s", logPath, lastLine)
 					}
 					if strings.Contains(strings.ToLower(lastLine), "operation not permitted") || hasContainerVaultPath(args) {
 						exePath, _ := os.Executable()
 						if exePath == "" {
 							exePath = "enpasscli"
 						}
-						fmt.Printf("  %s macOS TCC hint: grant Full Disk Access to %q in System Settings -> Privacy & Security -> Full Disk Access if launchd cannot read a vault under ~/Library/Containers/\n", warnMark, exePath)
+						tccHint := fmt.Sprintf("macOS TCC hint: grant Full Disk Access to %q in System Settings -> Privacy & Security -> Full Disk Access if launchd cannot read a vault under ~/Library/Containers/", exePath)
+						if hint != "" {
+							hint += " | " + tccHint
+						} else {
+							hint = tccHint
+						}
 					}
 				}
 			}
+			checks = append(checks, tui.DoctorCheck{
+				Name:   "Agent Socket",
+				Status: tui.DoctorFail,
+				Detail: fmt.Sprintf("SSH agent socket missing: %s (is 'enpasscli ssh-agent' running?)", sock),
+				Hint:   hint,
+			})
 		} else {
 			perm := info.Mode().Perm()
 			if perm&0o077 != 0 {
-				fmt.Printf("  %s Socket %s has overly permissive mode %04o (expected 0600)\n", failMark, sock, perm)
+				checks = append(checks, tui.DoctorCheck{
+					Name:   "Socket Permissions",
+					Status: tui.DoctorFail,
+					Detail: fmt.Sprintf("Socket %s has overly permissive mode %04o (expected 0600)", sock, perm),
+				})
 			} else {
-				fmt.Printf("  %s Socket exists with mode %04o: %s\n", okMark, perm, sock)
+				checks = append(checks, tui.DoctorCheck{
+					Name:   "Socket Permissions",
+					Status: tui.DoctorOK,
+					Detail: fmt.Sprintf("Socket exists with mode %04o: %s", perm, sock),
+				})
 			}
 			if c, derr := net.DialTimeout("unix", sock, 300*time.Millisecond); derr == nil {
 				_ = c.Close()
-				fmt.Printf("  %s Agent socket is accepting connections\n", okMark)
+				checks = append(checks, tui.DoctorCheck{
+					Name:   "Agent Connectivity",
+					Status: tui.DoctorOK,
+					Detail: "Agent socket is accepting connections",
+				})
 			} else {
-				fmt.Printf("  %s Socket exists but is stale (not accepting connections)\n", failMark)
+				checks = append(checks, tui.DoctorCheck{
+					Name:   "Agent Connectivity",
+					Status: tui.DoctorFail,
+					Detail: "Socket exists but is stale (not accepting connections)",
+				})
 			}
 		}
 	} else {
-		fmt.Printf("  %s Windows named pipe target: %s\n", okMark, sock)
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "Agent Socket",
+			Status: tui.DoctorOK,
+			Detail: fmt.Sprintf("Windows named pipe target: %s", sock),
+		})
 	}
 
 	// 3. Control socket status
 	if st, err := sshagent.SendControlCommand(sshagent.ControlSocketPath(sock), "status"); err == nil && st.OK {
-		fmt.Printf("  %s Control endpoint healthy (locked=%v, keys=%d, approval=%s)\n", okMark, st.Locked, st.KeyCount, st.ApprovalMode)
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "Control Endpoint",
+			Status: tui.DoctorOK,
+			Detail: fmt.Sprintf("Control endpoint healthy (locked=%v, keys=%d, approval=%s)", st.Locked, st.KeyCount, st.ApprovalMode),
+		})
 	} else {
-		fmt.Printf("  %s Control endpoint unreachable\n", warnMark)
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "Control Endpoint",
+			Status: tui.DoctorWarn,
+			Detail: "Control endpoint unreachable",
+		})
 	}
 
 	// 4. SSH_AUTH_SOCK & ~/.ssh/config check
 	if envSock := os.Getenv("SSH_AUTH_SOCK"); envSock == sock {
-		fmt.Printf("  %s SSH_AUTH_SOCK points to enpass-cli agent\n", okMark)
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "SSH_AUTH_SOCK",
+			Status: tui.DoctorOK,
+			Detail: "SSH_AUTH_SOCK points to enpasscli agent",
+		})
 	} else if envSock != "" {
-		fmt.Printf("  %s SSH_AUTH_SOCK=%q differs from %q (fine if using ~/.ssh/config IdentityAgent)\n", warnMark, envSock, sock)
+		checks = append(checks, tui.DoctorCheck{
+			Name:   "SSH_AUTH_SOCK",
+			Status: tui.DoctorWarn,
+			Detail: fmt.Sprintf("SSH_AUTH_SOCK=%q differs from %q (fine if using ~/.ssh/config IdentityAgent)", envSock, sock),
+		})
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		if b, err := os.ReadFile(filepath.Join(home, ".ssh", "config")); err == nil && strings.Contains(string(b), "enpass/config") {
-			fmt.Printf("  %s ~/.ssh/config includes ~/.ssh/enpass/config\n", okMark)
+			checks = append(checks, tui.DoctorCheck{
+				Name:   "SSH Client Include",
+				Status: tui.DoctorOK,
+				Detail: "~/.ssh/config includes ~/.ssh/enpass/config",
+			})
 		} else {
-			fmt.Printf("  %s ~/.ssh/config does not include ~/.ssh/enpass/config (run 'enpass-cli ssh-sync-config')\n", warnMark)
+			checks = append(checks, tui.DoctorCheck{
+				Name:   "SSH Client Include",
+				Status: tui.DoctorWarn,
+				Detail: "~/.ssh/config does not include ~/.ssh/enpass/config (run 'enpasscli ssh-sync-config')",
+			})
 		}
 	}
 
@@ -526,10 +617,132 @@ func runSSHDoctorCommand(logger *logrus.Logger, args *Args) {
 	if gitBin, err := exec.LookPath("git"); err == nil {
 		out, _ := exec.Command(gitBin, "config", "--get", "gpg.format").Output()
 		if strings.TrimSpace(string(out)) == "ssh" {
-			fmt.Printf("  %s Git SSH commit signing is enabled (gpg.format=ssh)\n", okMark)
+			checks = append(checks, tui.DoctorCheck{
+				Name:   "Git Commit Signing",
+				Status: tui.DoctorOK,
+				Detail: "Git SSH commit signing is enabled (gpg.format=ssh)",
+			})
 		} else {
-			fmt.Printf("  %s Git SSH commit signing not enabled (run 'enpass-cli ssh-git-setup')\n", warnMark)
+			checks = append(checks, tui.DoctorCheck{
+				Name:   "Git Commit Signing",
+				Status: tui.DoctorWarn,
+				Detail: "Git SSH commit signing not enabled (run 'enpasscli ssh-git-setup')",
+			})
 		}
+	}
+
+	return checks
+}
+
+func syncSSHConfigFromStatus(resp sshagent.ControlResponse, rules []sshagent.KeyRuleConfig, sock, sshDir string) (string, int, error) {
+	loaded := make([]sshagent.LoadedKey, 0, len(resp.Keys))
+	for _, k := range resp.Keys {
+		if strings.TrimSpace(k.PublicKey) == "" {
+			continue
+		}
+		pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(k.PublicKey))
+		if err != nil {
+			continue
+		}
+		var bms []sshagent.SSHBookmark
+		for _, bm := range k.Bookmarks {
+			bms = append(bms, sshagent.SSHBookmark{
+				Aliases:  append([]string(nil), bm.Aliases...),
+				HostName: bm.HostName,
+				User:     bm.User,
+				Port:     bm.Port,
+			})
+		}
+		loaded = append(loaded, sshagent.LoadedKey{
+			PublicKeyInfo: sshagent.PublicKeyInfo{
+				VaultName:   k.Vault,
+				ItemUUID:    k.ItemUUID,
+				ItemTitle:   k.Title,
+				KeyType:     k.KeyType,
+				Fingerprint: k.Fingerprint,
+				Comment:     k.Comment,
+				Category:    k.Category,
+				Tags:        append([]string(nil), k.Tags...),
+				PublicKey:   pub,
+				Bookmarks:   bms,
+			},
+		})
+	}
+	if len(resp.Keys) > 0 && len(loaded) == 0 {
+		return "", 0, errors.New("running ssh-agent predates live sync; restart ssh-agent or run 'enpasscli ssh-sync-config'")
+	}
+	return sshagent.SyncSSHConfig(loaded, rules, sock, sshDir)
+}
+
+func runSSHUICommand(logger *logrus.Logger, args *Args) {
+	if *args.nonInteractive {
+		logger.Fatal("ssh-ui cannot run in -nonInteractive mode")
+	}
+
+	fs := flag.NewFlagSet(cmdSSHUI, flag.ExitOnError)
+	socketFlag := fs.String("socket", "", "SSH agent socket path.")
+	sshDirFlag := fs.String("ssh-dir", "", "Target ~/.ssh directory (defaults to ~/.ssh).")
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
+		logger.WithError(err).Fatal("could not parse ssh-ui flags")
+	}
+
+	sock := resolveAgentSocketForCLI(args, *socketFlag)
+	ctl := sshagent.ControlSocketPath(sock)
+	sshDir := config.ExpandPath(*sshDirFlag)
+	if sshDir == "" {
+		if home, herr := os.UserHomeDir(); herr == nil {
+			sshDir = filepath.Join(home, ".ssh")
+		}
+	}
+	rules := extractSSHKeyRules(args.cfg)
+
+	prevLogOut := logger.Out
+	if prevLogOut == nil {
+		prevLogOut = os.Stderr
+	}
+	logger.SetOutput(io.Discard)
+
+	err := tui.RunSSHUI(tui.SSHUIOptions{
+		SocketPath:   sock,
+		ControlPath:  ctl,
+		SSHDir:       sshDir,
+		ConfigRules:  rules,
+		PollInterval: 2 * time.Second,
+		FetchStatus: func() (sshagent.ControlResponse, error) {
+			return sshagent.SendControlCommand(ctl, "status")
+		},
+		SendAction: func(req sshagent.ControlRequest) (sshagent.ControlResponse, error) {
+			return sshagent.SendControlRequest(ctl, req)
+		},
+		RunDoctor: func() []tui.DoctorCheck {
+			return collectSSHDoctorChecks(args, sock)
+		},
+		ReadSSHConfig: func() (string, error) {
+			if sshDir == "" {
+				return "", os.ErrNotExist
+			}
+			b, rerr := os.ReadFile(filepath.Join(sshDir, "enpass", "config"))
+			if rerr != nil {
+				return "", rerr
+			}
+			return string(b), nil
+		},
+		ReadGitSignKey: func() string {
+			gitBin, gerr := exec.LookPath("git")
+			if gerr != nil {
+				return ""
+			}
+			out, _ := exec.Command(gitBin, "config", "--get", "user.signingkey").Output()
+			return strings.TrimSpace(string(out))
+		},
+		SyncConfig: func(resp sshagent.ControlResponse) (string, int, error) {
+			return syncSSHConfigFromStatus(resp, rules, sock, sshDir)
+		},
+	})
+
+	logger.SetOutput(prevLogOut)
+	if err != nil {
+		logger.WithError(err).Fatal("ssh-ui exited with error")
 	}
 }
 

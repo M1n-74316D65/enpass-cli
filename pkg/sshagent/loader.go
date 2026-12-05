@@ -318,10 +318,10 @@ func LoadKeysFromVault(vault *enpass.Vault, opts LoadOptions) ([]LoadedKey, erro
 				Category:    g.category,
 				Tags:        tags,
 				PublicKey:   pub,
+				Bookmarks:   extractBookmarksFromItem(g),
 			},
-			Signer:    signer,
-			Bookmarks: extractBookmarksFromItem(g),
-			zeroFunc:  zeroFn,
+			Signer:   signer,
+			zeroFunc: zeroFn,
 		})
 	}
 

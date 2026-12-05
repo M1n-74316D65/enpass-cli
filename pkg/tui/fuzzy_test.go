@@ -39,6 +39,9 @@ func TestFuzzyScoreAndFilterEntries(t *testing.T) {
 	if strings.Contains(masked, "s3cr3t") || !strings.Contains(masked, "••••••••••••") {
 		t.Errorf("expected masked password in detail view:\n%s", masked)
 	}
+	if strings.Contains(masked, "[white]") || strings.Contains(masked, "[-]") {
+		t.Errorf("unexpected tview color tags in detail view:\n%s", masked)
+	}
 	revealed := FormatEntryDetail(e, true, time.Unix(1700000000, 0))
 	if !strings.Contains(revealed, "s3cr3t") {
 		t.Errorf("expected revealed password in detail view:\n%s", revealed)

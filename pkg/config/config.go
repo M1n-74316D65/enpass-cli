@@ -292,7 +292,7 @@ func (c *Config) ResolveVault(vaultFlag string) (VaultConfig, error) {
 		return VaultConfig{Name: d.Name, Path: d.Path}, nil
 	}
 
-	return VaultConfig{}, fmt.Errorf("no vault specified (pass -vault=PATH, set ENPASS_VAULT, or run 'enpass-cli init')")
+	return VaultConfig{}, fmt.Errorf("no vault specified (pass -vault=PATH, set ENPASS_VAULT, or run 'enpasscli init')")
 }
 
 // ExpandPath expands a leading "~" or "~/" to the current user's home directory.

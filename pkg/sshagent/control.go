@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 // AuditEntry records one SSH signing decision for `ssh-status`.
@@ -24,18 +26,33 @@ type AuditEntry struct {
 	Reason    string    `json:"reason,omitempty"`
 }
 
-// StatusKeySummary is a public-only key summary returned by `ssh-status`.
+// StatusBookmarkSummary describes one host bookmark in control status output.
+type StatusBookmarkSummary struct {
+	Aliases  []string `json:"aliases"`
+	HostName string   `json:"hostname,omitempty"`
+	User     string   `json:"user,omitempty"`
+	Port     int      `json:"port,omitempty"`
+}
+
+// StatusKeySummary is a public-only key summary returned by `ssh-status` and `ssh-ui`.
 type StatusKeySummary struct {
-	Vault       string   `json:"vault,omitempty"`
-	Title       string   `json:"title"`
-	KeyType     string   `json:"key_type"`
-	Fingerprint string   `json:"fingerprint"`
-	Tags        []string `json:"tags,omitempty"`
+	Vault       string                  `json:"vault,omitempty"`
+	ItemUUID    string                  `json:"item_uuid,omitempty"`
+	Title       string                  `json:"title"`
+	Category    string                  `json:"category,omitempty"`
+	KeyType     string                  `json:"key_type"`
+	Fingerprint string                  `json:"fingerprint"`
+	Comment     string                  `json:"comment,omitempty"`
+	PublicKey   string                  `json:"public_key,omitempty"`
+	Tags        []string                `json:"tags,omitempty"`
+	Bookmarks   []StatusBookmarkSummary `json:"bookmarks,omitempty"`
 }
 
 // ControlRequest is sent to the agent admin control socket.
 type ControlRequest struct {
-	Action string `json:"action"` // "status" | "lock" | "reload"
+	Action      string `json:"action"` // "status" | "lock" | "reload" | "clear-approvals" | "revoke-approval"
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Scope       string `json:"scope,omitempty"`
 }
 
 // ControlResponse is returned by the agent admin control socket.
@@ -45,9 +62,12 @@ type ControlResponse struct {
 	Locked       bool               `json:"locked"`
 	ApprovalMode ApprovalMode       `json:"approval_mode,omitempty"`
 	AutoLock     string             `json:"auto_lock,omitempty"`
+	AutoLockIn   int64              `json:"auto_lock_in,omitempty"`
 	Uptime       string             `json:"uptime,omitempty"`
+	EventSeq     uint64             `json:"event_seq,omitempty"`
 	KeyCount     int                `json:"key_count"`
 	Keys         []StatusKeySummary `json:"keys,omitempty"`
+	Approvals    []ApprovalSummary  `json:"approvals,omitempty"`
 	RecentEvents []AuditEntry       `json:"recent_events,omitempty"`
 }
 
@@ -67,47 +87,88 @@ func ControlSocketPath(agentSocketPath string) string {
 	return filepath.Join(dir, base+"-ctl.sock")
 }
 
-// Status returns a point-in-time snapshot of the agent's status and audit log.
+func toStatusKeySummary(info PublicKeyInfo) StatusKeySummary {
+	var pubStr string
+	if info.PublicKey != nil {
+		pubStr = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(info.PublicKey)))
+	}
+	var bms []StatusBookmarkSummary
+	for _, bm := range info.Bookmarks {
+		bms = append(bms, StatusBookmarkSummary{
+			Aliases:  append([]string(nil), bm.Aliases...),
+			HostName: bm.HostName,
+			User:     bm.User,
+			Port:     bm.Port,
+		})
+	}
+	return StatusKeySummary{
+		Vault:       info.VaultName,
+		ItemUUID:    info.ItemUUID,
+		Title:       info.ItemTitle,
+		Category:    info.Category,
+		KeyType:     info.KeyType,
+		Fingerprint: info.Fingerprint,
+		Comment:     info.Comment,
+		PublicKey:   pubStr,
+		Tags:        append([]string(nil), info.Tags...),
+		Bookmarks:   bms,
+	}
+}
+
+// Status returns a point-in-time snapshot of the agent's status, cached approvals, and audit log.
 func (a *EnpassAgent) Status() ControlResponse {
 	a.mu.RLock()
-	defer a.mu.RUnlock()
-
 	var summaries []StatusKeySummary
+	titleByFP := make(map[string]string)
 	if a.locked {
 		if a.cachePublicKeys {
 			for _, k := range a.pubCache {
-				summaries = append(summaries, StatusKeySummary{
-					Vault:       k.VaultName,
-					Title:       k.ItemTitle,
-					KeyType:     k.KeyType,
-					Fingerprint: k.Fingerprint,
-					Tags:        k.Tags,
-				})
+				summaries = append(summaries, toStatusKeySummary(k))
+				titleByFP[k.Fingerprint] = k.ItemTitle
 			}
 		}
 	} else {
 		for _, k := range a.keys {
-			summaries = append(summaries, StatusKeySummary{
-				Vault:       k.VaultName,
-				Title:       k.ItemTitle,
-				KeyType:     k.KeyType,
-				Fingerprint: k.Fingerprint,
-				Tags:        k.Tags,
-			})
+			summaries = append(summaries, toStatusKeySummary(k.PublicKeyInfo))
+			titleByFP[k.Fingerprint] = k.ItemTitle
 		}
 	}
 
 	events := make([]AuditEntry, len(a.audit))
 	copy(events, a.audit)
 
+	locked := a.locked
+	mode := a.policy.mode
+	autoLockStr := a.autoLock.String()
+	var autoLockIn int64
+	if !a.locked && a.autoLock > 0 {
+		if rem := a.autoLock - time.Since(a.lastActivity); rem > 0 {
+			autoLockIn = int64(rem.Round(time.Second).Seconds())
+		}
+	}
+	uptime := time.Since(a.startedAt).Round(time.Second).String()
+	seq := a.eventSeq
+	// Release a.mu before acquiring policy.cacheMu to maintain strict lock ordering.
+	a.mu.RUnlock()
+
+	approvals := a.policy.Snapshot()
+	for i := range approvals {
+		if t, ok := titleByFP[approvals[i].Fingerprint]; ok {
+			approvals[i].KeyTitle = t
+		}
+	}
+
 	return ControlResponse{
 		OK:           true,
-		Locked:       a.locked,
-		ApprovalMode: a.policy.mode,
-		AutoLock:     a.autoLock.String(),
-		Uptime:       time.Since(a.startedAt).Round(time.Second).String(),
+		Locked:       locked,
+		ApprovalMode: mode,
+		AutoLock:     autoLockStr,
+		AutoLockIn:   autoLockIn,
+		Uptime:       uptime,
+		EventSeq:     seq,
 		KeyCount:     len(summaries),
 		Keys:         summaries,
+		Approvals:    approvals,
 		RecentEvents: events,
 	}
 }
@@ -115,11 +176,31 @@ func (a *EnpassAgent) Status() ControlResponse {
 func (a *EnpassAgent) recordAudit(entry AuditEntry) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	const maxAudit = 20
+	const maxAudit = 100
+	a.eventSeq++
 	a.audit = append(a.audit, entry)
 	if len(a.audit) > maxAudit {
 		a.audit = a.audit[len(a.audit)-maxAudit:]
 	}
+}
+
+// ClearApprovals removes all cached policy approvals without locking the agent.
+func (a *EnpassAgent) ClearApprovals() {
+	a.policy.Clear()
+	a.mu.Lock()
+	a.eventSeq++
+	a.mu.Unlock()
+}
+
+// RevokeApproval removes a single cached approval identified by key fingerprint and raw scope.
+func (a *EnpassAgent) RevokeApproval(fingerprint, scope string) bool {
+	if !a.policy.Revoke(fingerprint, scope) {
+		return false
+	}
+	a.mu.Lock()
+	a.eventSeq++
+	a.mu.Unlock()
+	return true
 }
 
 // ForceReload triggers an immediate reload from the configured reload/unlock callbacks.
@@ -205,6 +286,17 @@ func ServeControl(ctx context.Context, backend *EnpassAgent, ln net.Listener) er
 				} else {
 					resp = backend.Status()
 				}
+			case "clear-approvals":
+				backend.ClearApprovals()
+				resp = backend.Status()
+			case "revoke-approval":
+				if strings.TrimSpace(req.Fingerprint) == "" || strings.TrimSpace(req.Scope) == "" {
+					resp = ControlResponse{OK: false, Error: "fingerprint and scope are required"}
+				} else if !backend.RevokeApproval(req.Fingerprint, req.Scope) {
+					resp = ControlResponse{OK: false, Error: "approval not found"}
+				} else {
+					resp = backend.Status()
+				}
 			default:
 				resp = ControlResponse{OK: false, Error: fmt.Sprintf("unknown action %q", req.Action)}
 			}
@@ -213,8 +305,13 @@ func ServeControl(ctx context.Context, backend *EnpassAgent, ln net.Listener) er
 	}
 }
 
-// SendControlCommand sends a single admin command to a running ssh-agent control endpoint.
+// SendControlCommand sends a single admin action to a running ssh-agent control endpoint.
 func SendControlCommand(ctlPath, action string) (ControlResponse, error) {
+	return SendControlRequest(ctlPath, ControlRequest{Action: action})
+}
+
+// SendControlRequest sends a structured admin request to a running ssh-agent control endpoint.
+func SendControlRequest(ctlPath string, req ControlRequest) (ControlResponse, error) {
 	conn, err := dialControl(ctlPath)
 	if err != nil {
 		return ControlResponse{}, fmt.Errorf("could not connect to ssh-agent control socket %q: %w", ctlPath, err)
@@ -222,12 +319,12 @@ func SendControlCommand(ctlPath, action string) (ControlResponse, error) {
 	defer conn.Close()
 
 	timeout := 5 * time.Second
-	if strings.EqualFold(strings.TrimSpace(action), "reload") {
+	if strings.EqualFold(strings.TrimSpace(req.Action), "reload") {
 		timeout = 2 * time.Minute
 	}
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
-	if err := json.NewEncoder(conn).Encode(ControlRequest{Action: action}); err != nil {
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return ControlResponse{}, err
 	}
 	var resp ControlResponse

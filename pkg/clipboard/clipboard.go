@@ -83,7 +83,7 @@ func ClearIfMatchesSalted(saltHex, macHex string) (bool, error) {
 	return true, nil
 }
 
-// ScheduleClear launches a detached helper process (`enpass-cli _clear-clipboard`)
+// ScheduleClear launches a detached helper process (`enpasscli _clear-clipboard`)
 // that waits for `after` and clears the clipboard only if its salted HMAC still
 // matches the copied secret. Neither the secret nor its hash is placed in argv/env.
 func ScheduleClear(secret string, after time.Duration) error {

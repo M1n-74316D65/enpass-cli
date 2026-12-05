@@ -34,7 +34,7 @@ type vaultSource struct {
 	lastModTime time.Time
 }
 
-// runSSHAgentCommand handles `enpass-cli ssh-agent`. It supports both single-vault
+// runSSHAgentCommand handles `enpasscli ssh-agent`. It supports both single-vault
 // CLI invocation (-vault=...) and multi-vault config.toml / agent.toml configuration.
 func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 	fs := flag.NewFlagSet(cmdSSHAgent, flag.ExitOnError)
@@ -259,7 +259,7 @@ func runSSHAgentCommand(logger *logrus.Logger, args *Args) {
 				"socket":    socketPath,
 				"approval":  approvalMode,
 				"auto_lock": autoLock,
-			}).Info("enpass-cli ssh-agent listening")
+			}).Info("enpasscli ssh-agent listening")
 			if runtime.GOOS != "windows" {
 				fmt.Printf("export SSH_AUTH_SOCK=%q\n", socketPath)
 			}
@@ -506,7 +506,7 @@ func runSSHPubCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 // runSSHSignCommand is a gpg.ssh.program wrapper (analogous to 1Password's op-ssh-sign)
-// that points SSH_AUTH_SOCK at enpass-cli's agent socket and runs ssh-keygen.
+// that points SSH_AUTH_SOCK at enpasscli's agent socket and runs ssh-keygen.
 func runSSHSignCommand(logger *logrus.Logger, args *Args) {
 	socketPath := resolveAgentSocketForCLI(args, "")
 

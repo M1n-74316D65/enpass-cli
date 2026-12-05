@@ -58,7 +58,7 @@ func runReadCommand(logger *logrus.Logger, args *Args) {
 		logger.WithError(err).Fatal("could not parse read flags")
 	}
 	if fs.NArg() != 1 {
-		logger.Fatal("read requires a single secret reference: enpass-cli read \"enpass://<vault>/<item>/<field>\"")
+		logger.Fatal("read requires a single secret reference: enpasscli read \"enpass://<vault>/<item>/<field>\"")
 	}
 
 	resolver := makeSecretResolver(logger, args)
@@ -168,7 +168,7 @@ func runRunCommand(logger *logrus.Logger, args *Args) {
 		cmdArgs = cmdArgs[1:]
 	}
 	if len(cmdArgs) == 0 {
-		logger.Fatal("run requires a command: enpass-cli run [--env-file=.env.tpl] -- <command> [args...]")
+		logger.Fatal("run requires a command: enpasscli run [--env-file=.env.tpl] -- <command> [args...]")
 	}
 
 	resolver := makeSecretResolver(logger, args)

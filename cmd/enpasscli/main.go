@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -63,6 +64,8 @@ const (
 	cmdSSHLock        = "ssh-lock"
 	cmdSSHReload      = "ssh-reload"
 	cmdSSHDoctor      = "ssh-doctor"
+	cmdSSHUI          = "ssh-ui"
+	cmdShellInit      = "shell-init"
 	cmdClearClipboard = "_clear-clipboard"
 	cmdSessionDaemon  = "_session-daemon"
 
@@ -84,8 +87,8 @@ var (
 		cmdUnlock: {}, cmdLock: {}, cmdStatus: {}, cmdCompletion: {},
 		cmdSSHAgent: {}, cmdSSHImport: {}, cmdSSHKeygen: {}, cmdSSHPub: {}, cmdSSHSign: {},
 		cmdSSHSetup: {}, cmdSSHSyncConfig: {}, cmdSSHGitSetup: {},
-		cmdSSHStatus: {}, cmdSSHLock: {}, cmdSSHReload: {}, cmdSSHDoctor: {},
-		cmdClearClipboard: {}, cmdSessionDaemon: {},
+		cmdSSHStatus: {}, cmdSSHLock: {}, cmdSSHReload: {}, cmdSSHDoctor: {}, cmdSSHUI: {},
+		cmdShellInit: {}, cmdClearClipboard: {}, cmdSessionDaemon: {},
 	}
 )
 
@@ -94,8 +97,9 @@ type Args struct {
 	// params
 	filters []string
 	// loaded config
-	cfg     *config.Config
-	cfgPath string
+	cfg       *config.Config
+	cfgPath   string
+	vaultName string
 	// flags
 	configPath       *string
 	vaultPath        *string
@@ -191,7 +195,7 @@ func prompt(logger *logrus.Logger, args *Args, msg string) string {
 }
 
 func printHelp() {
-	fmt.Println("Usage: enpass-cli [flags] <command> [command-flags] [filters...]")
+	fmt.Println("Usage: enpasscli [flags] <command> [command-flags] [filters...]")
 	fmt.Println()
 	fmt.Println("Setup & Session:")
 	fmt.Println("  init              Interactive setup wizard (discovers vaults, writes config.toml)")
@@ -230,14 +234,16 @@ func printHelp() {
 	fmt.Println("  ssh-pub [filter]  Print OpenSSH public keys stored in the vault")
 	fmt.Println("  ssh-sync-config   Export public keys & generate ~/.ssh/enpass/config bookmarks")
 	fmt.Println("  ssh-git-setup     Configure Git SSH commit signing with a vault key")
-	fmt.Println("  ssh-sign          Git gpg.ssh.program wrapper using enpass-cli's agent")
+	fmt.Println("  ssh-sign          Git gpg.ssh.program wrapper using enpasscli's agent")
 	fmt.Println("  ssh-status        Inspect running ssh-agent keys and recent signing audit log")
 	fmt.Println("  ssh-lock          Immediately lock the running ssh-agent")
 	fmt.Println("  ssh-reload        Force reload of keys from vaults in the running ssh-agent")
 	fmt.Println("  ssh-doctor        Run diagnostic checks on SSH agent, socket, config, and Git")
+	fmt.Println("  ssh-ui            Interactive TUI for SSH agent keys, approvals, activity & doctor")
 	fmt.Println()
 	fmt.Println("Misc:")
-	fmt.Println("  completion <sh>   Output shell completion script (bash, zsh, fish, powershell)")
+	fmt.Println("  completion <sh>   Output shell completion script (bash, zsh, fish, powershell, nushell)")
+	fmt.Println("  shell-init [sh]   Output/install shell integration (SSH_AUTH_SOCK, completions, helpers)")
 	fmt.Println("  dryrun            Test vault opening")
 	fmt.Println("  version           Print version")
 	fmt.Println("  help              Print this help")
@@ -515,16 +521,28 @@ func entryPassword(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 }
 
 func envEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
-	if len(args.filters) == 0 {
+	fs := flag.NewFlagSet(cmdEnv, flag.ExitOnError)
+	shellFlag := fs.String("shell", "", "Target shell syntax for output: posix, bash, zsh, fish, powershell.")
+	if err := fs.Parse(reorderFlagsForFlagSet(fs, args.filters)); err != nil {
+		logger.WithError(err).Fatal("could not parse env flags")
+	}
+
+	targetShell := strings.TrimSpace(*shellFlag)
+	if _, err := formatEnvAssignment(targetShell, "TEST_VAR", "val"); err != nil {
+		logger.WithError(err).Fatal("invalid -shell option")
+	}
+
+	varArgs := fs.Args()
+	if len(varArgs) == 0 {
 		logger.Fatal("env command requires at least one VARNAME=filter argument")
 	}
 
 	var jsonResult map[string]string
 	if *args.jsonOutput {
-		jsonResult = make(map[string]string, len(args.filters))
+		jsonResult = make(map[string]string, len(varArgs))
 	}
 
-	for _, arg := range args.filters {
+	for _, arg := range varArgs {
 		eqIdx := strings.Index(arg, "=")
 		if eqIdx < 1 {
 			logger.Fatalf("invalid argument %q: expected VARNAME=filter", arg)
@@ -625,7 +643,11 @@ func envEntries(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		if jsonResult != nil {
 			jsonResult[varName] = value
 		} else {
-			fmt.Printf("%s='%s'\n", varName, shellQuote(value))
+			line, ferr := formatEnvAssignment(targetShell, varName, value)
+			if ferr != nil {
+				logger.WithError(ferr).Fatal("could not format env output")
+			}
+			fmt.Println(line)
 		}
 	}
 
@@ -643,6 +665,10 @@ func shellQuote(s string) string {
 }
 
 func ui(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
+	if *args.nonInteractive {
+		logger.Fatal("ui cannot run in -nonInteractive mode")
+	}
+
 	typeFilter := *args.cardType
 	if typeFilter == "password" {
 		typeFilter = ""
@@ -701,15 +727,34 @@ func ui(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 		})
 	}
 
+	vaultName := strings.TrimSpace(args.vaultName)
+	if vaultName == "" && *args.vaultPath != "" {
+		vaultName = filepath.Base(*args.vaultPath)
+	}
+
+	prevLogOut := logger.Out
+	if prevLogOut == nil {
+		prevLogOut = os.Stderr
+	}
+	logger.SetOutput(io.Discard)
+	vault.SetLogOutput(io.Discard)
+
 	clipboard.Primary = *args.clipboardPrimary
 	err = tui.Run(entries, tui.Options{
 		IncludeTrashed:  *args.trashed,
 		IncludeArchived: *args.archived,
 		ClipboardClear:  resolveClipboardClearDuration(logger, args),
+		VaultName:       vaultName,
 		OnTrash: func(entryUUID string) error {
 			return vault.TrashEntry(entryUUID)
 		},
+		OnRestore: func(entryUUID string) error {
+			return vault.RestoreEntry(entryUUID)
+		},
 	})
+
+	logger.SetOutput(prevLogOut)
+	vault.SetLogOutput(prevLogOut)
 	if err != nil {
 		logger.WithError(err).Fatal("TUI exited with error")
 	}
@@ -1195,6 +1240,9 @@ func main() {
 	case cmdCompletion:
 		runCompletionCommand(logger, args)
 		return
+	case cmdShellInit:
+		runShellInitCommand(logger, args)
+		return
 	case cmdGenerate:
 		runGenerateCommand(logger, args)
 		return
@@ -1243,13 +1291,17 @@ func main() {
 	case cmdSSHDoctor:
 		runSSHDoctorCommand(logger, args)
 		return
+	case cmdSSHUI:
+		runSSHUICommand(logger, args)
+		return
 	}
 
 	vc, err := args.cfg.ResolveVault(*args.vaultPath)
 	if err != nil {
-		logger.WithError(err).Fatal("could not resolve vault (pass -vault=PATH or run 'enpass-cli init')")
+		logger.WithError(err).Fatal("could not resolve vault (pass -vault=PATH or run 'enpasscli init')")
 	}
 	*args.vaultPath = vc.Path
+	args.vaultName = vc.Name
 
 	vault, err := enpass.NewVault(vc.Path, logger.Level)
 	if err != nil {

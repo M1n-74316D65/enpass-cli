@@ -128,15 +128,16 @@ Inspect live agent status, signing audit events, and diagnostics:
 ```sh
 enpasscli ssh-doctor
 enpasscli ssh-status
+enpasscli ssh-ui
 enpasscli ssh-reload
 enpasscli ssh-lock
 enpasscli status
 enpasscli lock
 ```
 
-### Non-blocking `~/.zshrc` socket probe
+### Non-blocking shell integration (`bash`, `zsh`, `fish`, `powershell`, `nushell`)
 
-For tools (`ssh-add`, `scp`, `git`, CLI wrappers) that ignore `~/.ssh/config` `IdentityAgent`, probe the socket without blocking interactive shell startup:
+For new setups or multi-shell environments, generate `SSH_AUTH_SOCK`, tab completions, and `enpass-env` in one line with `enpasscli shell-init <shell>` (or `-install` / `-uninstall`). For manual LaunchAgent probing in `~/.zshrc`, tools (`ssh-add`, `scp`, `git`, CLI wrappers) that ignore `~/.ssh/config` `IdentityAgent` can probe the socket without blocking interactive shell startup:
 
 ```zsh
 _enpass_sock="$HOME/Library/Caches/enpass-cli/agent.sock"

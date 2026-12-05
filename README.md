@@ -65,7 +65,8 @@ $ enpasscli unlock -timeout=4h
 $ enpasscli status
 $ enpasscli lock
 
-$ # shell completion (bash, zsh, fish, powershell)
+$ # shell integration & completion (bash, zsh, fish, powershell, nushell)
+$ eval "$(enpasscli shell-init zsh)"
 $ source <(enpasscli completion zsh)
 
 $ # move to trash / restore / permanently delete
@@ -118,7 +119,7 @@ Commands
 | `read URI` | Resolve a single `enpass://<vault>/<item>/<field>[?totp=1]` secret reference |
 | `run -- CMD` | Run a command with `enpass://` env vars resolved and secrets masked in stdout/stderr |
 | `inject` | Render `{{ enpass://... }}` placeholders in config templates (`-i`, `-o`, `-f`) |
-| `env VAR=FILTER` | Output entry field as shell-safe `KEY='value'` lines |
+| `env [-shell=SH] VAR=FILTER` | Output entry field as shell-safe assignments (`posix`, `bash`, `zsh`, `fish`, `powershell`, JSON) |
 | `generate` | Generate a cryptographically random password or Diceware passphrase |
 | `attach list\|get` | List or extract inline and `.enpassattach` vault attachments |
 | `ui` | Interactive 2-pane TUI with live fuzzy search, detail pane, live TOTP bar, and 1-key copy |
@@ -139,7 +140,9 @@ Commands
 | `ssh-lock` | Immediately lock the running SSH agent and zero key material |
 | `ssh-reload` | Force reload of SSH keys from vaults in the running SSH agent |
 | `ssh-doctor` | Diagnose SSH agent socket, permissions, `SSH_AUTH_SOCK`, `~/.ssh/config`, and Git signing |
-| `completion SHELL` | Output shell completion script for `bash`, `zsh`, `fish`, or `powershell` |
+| `ssh-ui` | Interactive Bubble Tea v2 TUI for SSH keys, live signing activity, approvals & doctor |
+| `completion SHELL` | Output shell completion script for `bash`, `zsh`, `fish`, `powershell`, or `nushell` |
+| `shell-init [SHELL]` | Output or `-install` shell integration (`SSH_AUTH_SOCK`, completions, `enpass-env`, optional keybindings) |
 | `dryrun` | Opens the vault without reading anything from it |
 | `version` | Print the version |
 | `help` | Print the help text |
@@ -246,7 +249,7 @@ Development
 
 # to build it yourself
 % make build
-% ./enpass-cli -vault=foo list
+% ./enpasscli -vault=foo list
 ```
 
 Testing Code

@@ -37,6 +37,7 @@ type EnpassAgent struct {
 	lastActivity    time.Time
 	startedAt       time.Time
 	audit           []AuditEntry
+	eventSeq        uint64
 
 	policy      *PolicyEngine
 	reloadFunc  func() ([]LoadedKey, bool, error)
@@ -162,6 +163,7 @@ func (a *EnpassAgent) checkAutoLock() {
 
 func (a *EnpassAgent) lockAgentLocked() func() {
 	a.lockGen++
+	a.eventSeq++
 	zeroLoadedKeys(a.keys)
 	a.keys = nil
 	a.locked = true
@@ -193,6 +195,7 @@ func (a *EnpassAgent) setKeysLocked(keys []LoadedKey) {
 	copy(copied, keys)
 	a.keys = copied
 	a.locked = false
+	a.eventSeq++
 	a.lastActivity = time.Now()
 
 	if a.cachePublicKeys {

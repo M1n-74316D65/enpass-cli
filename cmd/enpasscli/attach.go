@@ -57,7 +57,7 @@ func runAttachCommand(logger *logrus.Logger, vault *enpass.Vault, args *Args) {
 			logger.WithError(err).Fatal("could not parse attach get flags")
 		}
 		if fs.NArg() < 2 {
-			logger.Fatal("usage: enpass-cli attach get [-o file] [-f] <entry-filter> <attachment-name>")
+			logger.Fatal("usage: enpasscli attach get [-o file] [-f] <entry-filter> <attachment-name>")
 		}
 		entry, err := pickUniqueEntry(vault, "", []string{fs.Arg(0)}, args)
 		if err != nil {
